@@ -260,7 +260,15 @@ Placed before the layered SE the EQ scores 1.924, and after it 2.029.
 ### 8.1 Overlap behaviour
 
 * Chain against dry and add: 16 charts scored on overlap frames, `chain` beats `dry` on 13 and `add` on all 16 (full numbers under 8.1 above).
-* Laser plus laser: on `2335_specterchaser_coyaan` 5m measure 62 beats 3 to 4, VOL-L held at 1.0 and VOL-R sweeping, both on C4=2 (LPF 600 to 15000 Hz, Q 5), no FX live. Chaining gives a mean band deviation of 9.78 dB against 2.51 dB for the later run alone. The capture shows the authored Q=5 resonance (0.8 to 1.6 kHz at -7.2 dB against -12.8 dry), and uncapped Q takes the deviation from 2.51 to 0.94 dB.
+* Laser plus laser: on `2335_specterchaser_coyaan` 5m measure 62 beats 3 to 4, VOL-L held at 1.0 and VOL-R sweeping, both on C4=2 (LPF 600 to 15000 Hz, Q 5), no FX live. Chaining gives a mean band deviation of 9.78 dB against 2.51 dB for the later run alone. The capture shows the authored Q=5 resonance (0.8 to 1.6 kHz at -7.2 dB against -12.8 dry), and uncapped Q takes the deviation from 2.51 to 0.94 dB. VOL-L's nodes there carry C8=2 (off), so VOL-R is the driving laser.
+* Larger knob drives (§4.2), against the later run overwriting. Of 721 (chart, capture) pairs 640 contain a stretch where the rule matters. The 100 most affected (342 of 621 s), scored on those stretches only, go from 4.86 to 2.81 and all 100 improve once `1962_phony_tsumiki` and `1858_spearofjustice_tobyfox` (5.32 to 3.42) are aligned with a windowed fit. Audio outside the stretches is unchanged except for under 0.1 s on three charts and 0.4 s on `1764_bayonex_kameria`, where both knobs are equal and the driving laser only shifts the Bit Crusher's hold phase, and 8 sampled charts with no such stretch render bit-identical.
+* `1962_phony_tsumiki` needs that fit because `check_one_chart.py` gives it 210 samples/s of drift. With a windowed fit (0.46 samples/s) the changed spots score 5.50 before and 2.75 after, better in 13 of 13.
+
+### 4.2 Laser audio mode (v13 C8)
+
+* `FUN_1802409f0` in the older DLL (`0x1802c4300` in the 2026-07-16 build) builds both knobs from the segment's starting node, then takes the larger.
+* Charts with C8 set, scored on the frames the change touches: `0008_smooooch_kn` 4i 5.44 to 3.69, `2339_fluffyadventure_miini` 5m 4.97 to 2.85.
+* 16 v13 charts against gameplay videos (8 songs, EXH and MXM): stretches over 2.6 dB fall from 66 (39.9 s) to 9 (1.9 s). Of 65 laser stretches 60 drop below the threshold, median peak 3.58 to 1.19 dB. The 6 FX-hold stretches don't change.
 
 ### 8.2 High-Q laser passages
 

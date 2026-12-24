@@ -135,6 +135,16 @@ HPF:  cutoff = lo * ratio ** (    v/127)      # v=0 -> freqLo, v=127 -> freqHi
 
 `1/127 = 0.007874016f`.
 
+Each laser's knob comes from its position (0 left, 1 right) and its audio mode, chart column C8 in v13 (`vox_format.md`); older formats are always mode 0. A segment uses the mode of its starting node at both ends (`FUN_1802409f0`).
+
+| mode | VOL-L knob | VOL-R knob |
+|---|---|---|
+| 0 normal | pos | 1 - pos |
+| 1 inverted | 1 - pos | pos |
+| 2 off | 0 | 0 |
+
+When both lasers are live, the one with the larger knob drives, with its own effect (C4). The other isn't heard. The same knob drives the peak filter (§7) and the TAB PARAM ASSIGN sweep.
+
 Laser Bit Crusher (`0x180630a20`) ignores the chart rate once the knob moves: `rate = int(clamp(v/127, 0, 1) * 29.0 + 1.0)`, 1 to 30.
 
 ### 4.3 Bit Crusher (`0x18063fc60`)

@@ -93,7 +93,7 @@ Measured against the cabinet recording, the slam fits best at about 0.69, not 0.
 
 Laser nodes carry an effect number: `1` to `5` pick a defined effect, `6` means none, and `0` means peak filter, the default (870 of 894 left-laser nodes on the test song). The peak filter doesn't go through the effect engine; it uses a DirectSound parametric EQ (centre frequency, bandwidth, gain).
 
-It's driven from the gameplay-event code. Each frame it takes the farther-along of the two knobs (the right one mirrored) and remembers it. 80 ms later it maps that value, scaled to 0..127, through:
+It's driven from the gameplay-event code. Each frame it takes the farther-along of the two knobs (the right one mirrored; format 13 charts can also invert a laser or switch it off, see `vox_format.md` C8) and remembers it. 80 ms later it maps that value, scaled to 0..127, through:
 
 * a 128-entry hand-drawn frequency table (0, 6, 12, ... up to 10800 Hz), clamped to 80..16000 Hz;
 * bandwidth and gain from straight-line rules on the frequency, up to +15 dB;

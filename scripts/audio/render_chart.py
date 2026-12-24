@@ -44,6 +44,9 @@ PARAM_SWEEP_EFFECT = 6
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
 KNOB_MAX = 127.0
+# LaserPoint.audio_mode values; anything else is normal.
+AUDIO_INVERTED = 1
+AUDIO_OFF = 2
 
 
 def sample_index(tl, tick):
@@ -109,12 +112,30 @@ class LaserSegment(NamedTuple):
     curve: int
 
 
+def knob_position(position, mirror, audio_mode):
+    if audio_mode == AUDIO_OFF:
+        return 0.0
+    return 1.0 - position if mirror != (audio_mode == AUDIO_INVERTED) else position
+
+
 def laser_segments(points, mirror):
-    def knob(position):
-        return (1.0 - position if mirror else position) * KNOB_MAX
-    return [LaserSegment(current.tick, following.tick, knob(current.pos), knob(following.pos),
+    # A segment takes its audio mode from the point it starts at.
+    def knob(position, mode):
+        return knob_position(position, mirror, mode) * KNOB_MAX
+    return [LaserSegment(current.tick, following.tick, knob(current.pos, current.audio_mode),
+                knob(following.pos, current.audio_mode),
                 current.effect, current.curve_type)
             for current, following in zip(points, points[1:]) if current.node_type != 2]
+
+
+def knob_owner(left_knob, right_knob):
+    # The larger knob drives the filter; on a tie the previous owner keeps it.
+    difference = left_knob - right_knob
+    decided = np.abs(difference) > 1e-6 * KNOB_MAX
+    if not decided.any():
+        return np.ones(left_knob.size, bool)
+    last_decided = np.maximum.accumulate(np.where(decided, np.arange(left_knob.size), np.argmax(decided)))
+    return difference[last_decided] > 0.0
 
 
 def param_sweep_curve(chart, n):
@@ -128,8 +149,8 @@ def param_sweep_curve(chart, n):
             start, stop = max(0, sample_index(tl, current.tick)), min(n, sample_index(tl, following.tick))
             if stop <= start:
                 continue
-            start_pos = (1.0 - current.pos) if mirror else current.pos
-            end_pos = (1.0 - following.pos) if mirror else following.pos
+            start_pos = knob_position(current.pos, mirror, current.audio_mode)
+            end_pos = knob_position(following.pos, mirror, current.audio_mode)
             ramp = np.linspace(start_pos, end_pos, stop - start, endpoint=False, dtype=np.float32)
             existing = values[start:stop]
             replace = (~active[start:stop]) | (ramp > existing)
@@ -529,9 +550,12 @@ class Render:
         if args.no_laser:
             return peak_knob, peak_disabled
 
+        lanes = []
         for label, points, mirror in (("VOL-L", self.chart.laser[0], False),
                                       ("VOL-R", self.chart.laser[1], True)):
             segs = laser_segments(points, mirror)
+            lane_knob = np.zeros(n, np.float32)
+            lanes.append((label, segs, lane_knob))
             for seg in segs:
                 start, stop = self._sample_range(seg.start_tick, seg.end_tick)
                 if stop <= start:
@@ -543,12 +567,17 @@ class Render:
                 else:
                     ramp = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False,
                                        dtype=np.float32)
-                np.maximum(peak_knob[start:stop], ramp, out=peak_knob[start:stop])
+                lane_knob[start:stop] = ramp
                 if seg.tab_index != 0:
                     peak_disabled[start:stop] = True
 
+        np.maximum(lanes[0][2], lanes[1][2], out=peak_knob)
+        left_drives = knob_owner(lanes[0][2], lanes[1][2])
+        for (label, segs, _knob), drives in zip(lanes, (left_drives, ~left_drives)):
+            if args.laser_chain_overlap:
+                drives = np.ones(n, bool)
             for run in self._group_into_runs(segs):
-                self._apply_laser_run(run, label, chain)
+                self._apply_laser_run(run, label, chain, drives)
         return peak_knob, peak_disabled
 
     @staticmethod
@@ -562,7 +591,7 @@ class Render:
                 runs.append([seg])
         return runs
 
-    def _apply_laser_run(self, run, label, chain):
+    def _apply_laser_run(self, run, label, chain, drives):
         args, tl = self.args, self.tl
         tab_index = run[0].tab_index
         if tab_index >= 6 or (tab_index > 0 and tab_index - 1 >= len(self.tabdefs)):
@@ -607,7 +636,9 @@ class Render:
             right[start:stop] = self.quantize_stage(
                 right[start:stop] + rendered[1] - self.dry_right[start:stop])
         else:
-            left[start:stop], right[start:stop] = self.quantize_stereo(rendered)
+            mask = drives[start:stop]
+            for channel, wet in zip((left, right), self.quantize_stereo(rendered)):
+                channel[start:stop][mask] = wet[mask]
         self.applied["%s (%s)" % (name, label)] += 1
 
     def paramq_knob(self, peak_knob, peak_disabled):
