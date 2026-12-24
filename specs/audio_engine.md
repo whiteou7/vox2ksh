@@ -316,6 +316,10 @@ for pass in ceil(st) .. 0:
         counter += 1 ; wrap at 22050/rate
 ```
 
+One flanger serves the whole chart. `counter` is a generator field (`gen+0x100`) set to zero only when the generator is built, so each hold carries on from where the last one ended, in render order (§5.4). A hold advances it by whole 512-sample blocks.
+
+Each pass reads up to `gen+0xcc` = 1328 samples of source from before the hold. `floor(pos)` is a truncation toward zero, so in the last pass a tap that falls before its block lands one sample late.
+
 ### 4.9 Wobble (`0x1806414f0`)
 
 An LFO sweeping one biquad. Params `mix, filterType, waveType, freqA, freqB, rate, Q`:
@@ -497,6 +501,12 @@ The beat in `measure,beat,cell` is one denominator unit, `res * 4 / den` cells: 
 ### 5.3c Laser positions
 
 Laser positions are integers 0 to 127 in format 10 and floats 0 to 1 in later formats (a value above 1 is divided by 127 whatever the version). `render_chart.py` takes laser points from `VoxChart`, so it reads them the same way the note converter does; a format 10 position of exactly `1` is 1/127, not full scale.
+
+### 5.4 Render order and overlapping holds
+
+The engine renders a chart's effects ahead of play: every FX-L hold, then every FX-R hold. Each hold reads the source track, not the other button's output. The second effect of a pair reads the first one's output.
+
+Where the two buttons overlap, the later press is heard until it ends, then the other hold again if it's still down.
 
 ## 6. Reference implementation
 
@@ -715,6 +725,8 @@ A gain and a hard clip, with no knee, lookahead or release. `--master-gain` sets
 
 `#TRACK AUTO TAB` lets a laser span run an effect pair borrowed from `#FXBUTTON EFFECT INFO`. `#TAB PARAM ASSIGN INFO` can attach a rule that the laser position drives one of the pair's parameters between two bounds. `render_chart.py` applies both (`--no-auto-tab` and `--no-param-assign-sweep` turn them off).
 
+The same rule applies to an ordinary FX hold while a C4=6 laser is live: both go through `FUN_18062ef70`.
+
 AUTO TAB is used in about a third of charts. PARAM ASSIGN has 24 rows in every chart, but only about 5% have nonzero C1 to C3.
 
 ```
@@ -729,7 +741,7 @@ AUTO TAB is used in about a third of charts. PARAM ASSIGN has 24 rows in every c
 
 The sweep is `value = C2 + (C3 - C2) * clamp(laserValue, 0, 1)`, refreshed every 512 samples, with `param1` and `param2` chosen by chain position. The control source is a C4=6 laser.
 
-The effect is not restarted per block. `FUN_18062ef70` clips each laser node overlapping the span into a 0x2c-byte segment (sample range, knob/127 values, and a flag at +0x28 set when the node is C4=6), and if any segment is flagged the whole span goes through the animated dispatcher `0x180633360`. For Pitch & Speed (`0x1806371f0`), the swept parameter becomes a `std::function` of time handed to a single `ApplyPitchAndSpeed` render over the segments' extent. Its evaluator `0x180637cc0` returns `C2 + (C3 - C2) * v` inside a flagged segment and the authored value elsewhere. `render_chart.py` reproduces a swept **mix** exactly by rendering the effect once at mix 0 and once at mix 100 and blending them per 512-sample block, weighted by the effect's wet share (the mix fraction, or its square for Pitch & Speed, §4.11). Every effect is affine in that share except Flanger, whose feedback path is exact only where the mix holds still. Other swept parameters are still re-rendered block by block.
+The effect is not restarted per block. `FUN_18062ef70` clips each laser node overlapping the span into a 0x2c-byte segment (sample range, knob/127 values, and a flag at +0x28 set when the node is C4=6), and if any segment is flagged the whole span goes through the animated dispatcher `0x180633360`. For Pitch & Speed (`0x1806371f0`), the swept parameter becomes a `std::function` of time handed to a single `ApplyPitchAndSpeed` render over the segments' extent. Its evaluator `0x180637cc0` returns `C2 + (C3 - C2) * v` inside a flagged segment and the authored value elsewhere. `render_chart.py` reproduces a swept **mix** exactly by rendering the effect once at mix 0 and once at mix 100 and blending them per 512-sample block, weighted by the effect's wet share (the mix fraction, or its square for Pitch & Speed, §4.11). Every effect is affine in that share except Flanger, whose feedback path is exact only where the mix holds still. A swept pitch is one render with the pitch ratio varying per sample. For any other parameter, each 512-sample block comes from a render of the whole span at that block's value (64 steps), so the effect's own clock runs on.
 
 Example: the AUTO TAB row `021,03,00  96  8` selects pair 8-2=6. If that pair's assign row is `6, 3, 3.00, 0.50`, the sweep drives param 3 of a Flanger, its period, from 3.00 to 0.50 measures. Most AUTO TAB spans land on an unmodulated pair and run at their authored parameters.
 

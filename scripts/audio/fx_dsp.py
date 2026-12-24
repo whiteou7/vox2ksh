@@ -604,7 +604,12 @@ def fx_sidechain(L, R, mix, period_sec, attack, hold, release, block=64):
     return outL.astype(np.float32), outR.astype(np.float32)
 
 
-def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64):
+def flanger_wrap(rate):
+    return 22050.0 / (max(float(rate), 0.0) * 0.5)
+
+
+def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64, counter=0, history=0):
+    # counter is the LFO position at the effect's first sample; the first `history` samples precede it.
     m = mixof(mix)
     d = clampf(float(delay_ms), 0.1, 3.0) * 44.1
     rate = max(float(rate), 0.0) * 0.5
@@ -617,15 +622,16 @@ def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64):
     top = int(math.ceil(st))
     wrap = 22050.0 / rate
     quarter = 11025.0 / rate
+    lfo = (counter - history + np.arange(L.size)) % wrap
+    in_block = (np.arange(L.size) - history) % block
 
     n = L.size
     curL, curR = L.astype(np.float64), R.astype(np.float64)
     idx = np.arange(n)
 
     for p in range(top, -1, -1):
-        c = (np.arange(n) % wrap)
-        sL = np.sin(c * rate * TWO_PI_OVER_SR)
-        c2 = (c + quarter) % wrap
+        sL = np.sin(lfo * rate * TWO_PI_OVER_SR)
+        c2 = (lfo + quarter) % wrap
         sR = np.sin(c2 * rate * TWO_PI_OVER_SR)
 
         posL = idx - (sL * depth + d)
@@ -634,6 +640,9 @@ def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64):
         def tap(buf, pos):
             i0 = np.floor(pos).astype(np.int64)
             fr = pos - i0
+            if p == 0:
+                # The engine truncates toward zero, so a tap from before the block lands one sample late.
+                i0 += (in_block < idx - pos) & (fr > 0.0)
             i0 = np.clip(i0, 0, n - 2)
             return buf[i0] * (1.0 - fr) + buf[i0 + 1] * fr
 
@@ -825,7 +834,8 @@ def _pv_window():
     return np.hanning(PV_FRAME + 1)[:PV_FRAME].astype(np.float64)
 
 
-def _pv_render(x, hop_a, n_out):
+def _pv_render(x, hop_a, n_out, track=None):
+    # track(i) gives frame i's analysis position when it isn't i * hop_a.
     if n_out <= 0:
         return np.zeros(0, np.float64)
     win = _pv_window()
@@ -835,7 +845,8 @@ def _pv_render(x, hop_a, n_out):
     pad = PV_FRAME // 2
     src = np.concatenate([np.zeros(pad), np.asarray(x, dtype=np.float64)])
     nframes = int(np.ceil((n_out + pad) / float(PV_HOP))) + 1
-    need = max(int(np.ceil(hop_a * nframes)), pad + PV_HOP) + PV_FRAME
+    at = track(np.arange(nframes)) if track else np.arange(nframes) * hop_a
+    need = max(int(np.ceil(at[-1] + hop_a)), pad + PV_HOP) + PV_FRAME
     if src.size < need:
         src = np.concatenate([src, np.zeros(need - src.size)])
 
@@ -870,11 +881,11 @@ def _pv_render(x, hop_a, n_out):
             mag, freq, ang = frozen
             phase = ang.copy() if phase is None else lock(phase + freq * PV_HOP, mag, ang)
         else:
-            mag, ang = analyse(int(i * hop_a))
+            mag, ang = analyse(int(at[i]))
             if phase is None:
                 phase = ang.copy()
             else:
-                phase = lock(phase + deviate(ang, prev, hop_a) * PV_HOP, mag, ang)
+                phase = lock(phase + deviate(ang, prev, at[i] - at[i - 1]) * PV_HOP, mag, ang)
             prev = ang
         o = i * PV_HOP
         acc[o:o + PV_FRAME] += np.fft.irfft(mag * np.exp(1j * phase)) * win
@@ -895,8 +906,32 @@ def _pv_channel(x, ratio, speed, n_out):
     return np.interp(pos, np.arange(mid.size), mid)
 
 
+def _pv_glide_channel(x, ratio, n_out):
+    # As _pv_channel at speed 1, with one pitch ratio per output sample.
+    pos = np.concatenate(([0.0], np.cumsum(ratio[:-1])))
+    end = int(np.ceil(pos[-1])) + 2
+
+    def track(frames):
+        at = frames * float(PV_HOP)
+        return np.interp(at, pos, np.arange(n_out)) + np.maximum(at - pos[-1], 0.0) / ratio[-1]
+
+    mid = _pv_render(x, PV_HOP / float(np.min(ratio)), end, track)
+    return np.interp(pos, np.arange(mid.size), mid)
+
+
 def pitch_speed_wet(m):
     return m * m
+
+
+def fx_pitch_glide(L, R, mix, semitones, lookahead):
+    # fx_pitch_speed at speed 1 with one semitone value per sample.
+    n = L.size
+    m = pitch_speed_wet(mixof(mix))
+    ratio = np.exp2(np.asarray(semitones, np.float64) / 12.0)
+    full_left, full_right, at = lookahead
+    need = n + PV_FRAME * 2
+    return tuple(((1.0 - m) * dry + m * _pv_glide_channel(full[at:at + need], ratio, n)).astype(np.float32)
+                 for dry, full in ((L, full_left), (R, full_right)))
 
 
 def fx_pitch_speed(L, R, mix, semitones, speed, block=512, lookahead=None):

@@ -264,6 +264,15 @@ Placed before the layered SE the EQ scores 1.924, and after it 2.029.
 * Larger knob drives (§4.2), against the later run overwriting. Of 721 (chart, capture) pairs 640 contain a stretch where the rule matters. The 100 most affected (342 of 621 s), scored on those stretches only, go from 4.86 to 2.81 and all 100 improve once `1962_phony_tsumiki` and `1858_spearofjustice_tobyfox` (5.32 to 3.42) are aligned with a windowed fit. Audio outside the stretches is unchanged except for under 0.1 s on three charts and 0.4 s on `1764_bayonex_kameria`, where both knobs are equal and the driving laser only shifts the Bit Crusher's hold phase, and 8 sampled charts with no such stretch render bit-identical.
 * `1962_phony_tsumiki` needs that fit because `check_one_chart.py` gives it 210 samples/s of drift. With a windowed fit (0.46 samples/s) the changed spots score 5.50 before and 2.75 after, better in 13 of 13.
 
+* Later press heard (§5.4): over the 24 reference charts with most overlaps, the 88 different-pair overlaps where FX-L starts second go from 6.28 to 1.76 dB (dry 5.30), better in 85. Where FX-R starts second (38) nothing changes: 1.71 to 1.61. The November 2026 v13 charts agree in 6 of 6.
+
+### 4.8 Flanger phase
+
+* Fitting the LFO's start phase to the audio of each hold in 16 v13 charts gives 115 clear fits on holds that don't overlap. A counter that runs through all FX-L holds and then all FX-R holds in 512-sample blocks predicts them to a median 0.007 of a sweep, and all 115 within 0.05. Running it in time order puts 16 within 0.05. Block sizes 1024 and 2048 give 105 and 61.
+* Flanger holds in those charts go from 2.00 to 1.17 dB, where the other effects sit at 1.11. The one-sample truncation accounts for 0.03 of that.
+* The phase, the overlap rule, sweeps on FX holds and pair chaining together, on 80 (chart, capture) pairs over the frames that changed: +1.29 dB mean, all 80 up. Flanger +1.25, 76 of 76 well-aligned charts up.
+* A pitch sweep on an FX hold: `2273_obliviouseutopia_alkome` 5m m13 beat 4 (pair 8, Wobble then Pitch & Speed, `8, 2, 0.00, 12.00`) goes from 4.0 to 2.1 dB. The fit over depth and delay peaks at scale 1.0 and no delay.
+
 ### 4.2 Laser audio mode (v13 C8)
 
 * `FUN_1802409f0` in the older DLL (`0x1802c4300` in the 2026-07-16 build) builds both knobs from the segment's starting node, then takes the larger.
