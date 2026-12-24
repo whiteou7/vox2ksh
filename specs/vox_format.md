@@ -269,13 +269,16 @@ Empty for all charts; purpose unknown.
 
 + C8:
     + **(v10/v12) Roll/swing length**, in 1/4th notes for types 1-5 and in *tenths* of a 1/4th note for types 6/7 (per the renderer — see the C3 table above; the inherited "1/32 note" reading is what the reference charters transcribe, not what the game does); `0` means "use the type's default length".
-    + **(v13) Not the length — a different field entirely, meaning unknown.** It takes only the values `0`, `1` and `2` (5806 and 3707 nonzero rows out of 93,574), across 106 of the 148 format-13 charts, all three node types, all curve types, both laser widths, and with no BPM relationship. Unlike a length it appears freely on rows carrying no roll at all (9489 of 93,086), and unlike cells-per-chain it never exceeds 2. This is the column an earlier pass here mistook for a still-mostly-empty length column.
+    + **(v13) Laser audio mode**: how this laser drives the sound filter. It changes only the sound, never the drawn laser or the judgement. A segment takes the mode of the point it starts at.
+        + `0`: Normal
+        + `1`: Inverted (the filter runs as if the laser were on the opposite side)
+        + `2`: Off (this laser doesn't drive the filter)
     + The v13 length is C9. Do not read a v13 `C8=0` as "use the type's default": the default applies when the *length column* is 0, which in v13 means C9.
 
 + C9:
     + **(v10/v12) (Optional) Cells per chain** — the number of cells per chain contributed by a laser segment. If unspecified, defaults to 12 for BPMs $< 255$ and 24 for BPMs $\geq 255$. Rare, and isolated to three charters (`i_kuroma`/`madeinlove_kuroma` in v10, `littleredridinghood_roughsketch` in v12), holding small values (1-12) consistent with the chain meaning and unrelated to roll length.
     + **(v13) Roll/swing length**, for *every* roll type — the same quantity in the same unit as v10/v12's C8, one column to the right. The ksh conversion is unchanged: `24 * C9` for types 1, 2, 3 and 5 (C9 in quarter notes), `3 * C9` for types 6/7, and `48 * C9` for type 4, which additionally carries a manual `tilt=` ramp. In v13 this is the last column any row carries.
-    + A v13 row can carry both C8 and C9 (23 rows corpus-wide, across types 1, 5 and 6). C8 is `1` or `2` on every one of them; C9 is the length. See [`camera.md`](camera.md).
+    + A v13 row can carry both C8 and C9: C8 is the audio mode, C9 is the length. See [`camera.md`](camera.md).
 
 + C10: (v13) Cells per chain, shifted from C9 (unverified)
 

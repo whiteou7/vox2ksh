@@ -44,6 +44,11 @@ PARAM_SWEEP_EFFECT = 6
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
 KNOB_MAX = 127.0
+# Samples of preceding audio the engine's flanger reads.
+FLANGER_HISTORY = 1328
+# LaserPoint.audio_mode values; anything else is normal.
+AUDIO_INVERTED = 1
+AUDIO_OFF = 2
 
 
 def sample_index(tl, tick):
@@ -109,12 +114,30 @@ class LaserSegment(NamedTuple):
     curve: int
 
 
+def knob_position(position, mirror, audio_mode):
+    if audio_mode == AUDIO_OFF:
+        return 0.0
+    return 1.0 - position if mirror != (audio_mode == AUDIO_INVERTED) else position
+
+
 def laser_segments(points, mirror):
-    def knob(position):
-        return (1.0 - position if mirror else position) * KNOB_MAX
-    return [LaserSegment(current.tick, following.tick, knob(current.pos), knob(following.pos),
+    # A segment takes its audio mode from the point it starts at.
+    def knob(position, mode):
+        return knob_position(position, mirror, mode) * KNOB_MAX
+    return [LaserSegment(current.tick, following.tick, knob(current.pos, current.audio_mode),
+                knob(following.pos, current.audio_mode),
                 current.effect, current.curve_type)
             for current, following in zip(points, points[1:]) if current.node_type != 2]
+
+
+def knob_owner(left_knob, right_knob):
+    # The larger knob drives the filter; on a tie the previous owner keeps it.
+    difference = left_knob - right_knob
+    decided = np.abs(difference) > 1e-6 * KNOB_MAX
+    if not decided.any():
+        return np.ones(left_knob.size, bool)
+    last_decided = np.maximum.accumulate(np.where(decided, np.arange(left_knob.size), np.argmax(decided)))
+    return difference[last_decided] > 0.0
 
 
 def param_sweep_curve(chart, n):
@@ -128,8 +151,8 @@ def param_sweep_curve(chart, n):
             start, stop = max(0, sample_index(tl, current.tick)), min(n, sample_index(tl, following.tick))
             if stop <= start:
                 continue
-            start_pos = (1.0 - current.pos) if mirror else current.pos
-            end_pos = (1.0 - following.pos) if mirror else following.pos
+            start_pos = knob_position(current.pos, mirror, current.audio_mode)
+            end_pos = knob_position(following.pos, mirror, current.audio_mode)
             ramp = np.linspace(start_pos, end_pos, stop - start, endpoint=False, dtype=np.float32)
             existing = values[start:stop]
             replace = (~active[start:stop]) | (ramp > existing)
@@ -285,6 +308,7 @@ class Render:
         self.applied = collections.Counter()
         self.skipped = collections.Counter()
         self.snapped = collections.Counter()
+        self.flanger_counter = 0
         self.wobble_state = {} if args.wobble_persist else None
 
     def quantize_stage(self, values):
@@ -294,6 +318,18 @@ class Render:
 
     def quantize_stereo(self, rendered, skip=0):
         return self.quantize_stage(rendered[0][skip:]), self.quantize_stage(rendered[1][skip:])
+
+    def _apply_flanger(self, left, right, params, lookahead):
+        source_left, source_right, at = lookahead
+        history, block = min(at, FLANGER_HISTORY), self.args.block
+        rendered = FX.fx_flanger(np.concatenate((source_left[at - history:at], left)),
+                                 np.concatenate((source_right[at - history:at], right)),
+                                 *params, block=block, counter=self.flanger_counter, history=history)
+        # One flanger serves the whole chart and its LFO never restarts; it advances by whole blocks.
+        if params[2] > 0.0:
+            advanced = self.flanger_counter + -(-left.size // block) * block
+            self.flanger_counter = advanced % int(FX.flanger_wrap(params[2]))
+        return rendered[0][history:], rendered[1][history:]
 
     def apply_button_effect(self, left, right, effect, tick, lookahead=None):
         args, tl, block = self.args, self.tl, self.args.block
@@ -316,8 +352,8 @@ class Render:
         if effect_id == 3:
             mix, delay_ms, measures, depth, stages = params[:5]
             measure = beat * tl.beats_per_measure_at(tick)
-            return FX.fx_flanger(left, right, mix, delay_ms, measures / measure, int(depth), stages,
-                                 block=block)
+            return self._apply_flanger(left, right, (mix, delay_ms, measures / measure, int(depth), stages),
+                                       lookahead)
         if effect_id == 4:
             return FX.fx_tapestop(left, right, *params[:3], block=block)
         if effect_id == 5:
@@ -381,6 +417,8 @@ class Render:
 
     def apply_fx_buttons(self):
         args = self.args
+        # The engine renders all of FX-L, then all of FX-R; where they overlap, the later press is heard.
+        heard_from = np.zeros(self.n, np.int64)
         lanes = (("FX-L", self.chart.fx[0]), ("FX-R", self.chart.fx[1]))
         for label, notes in lanes[::-1] if args.fx_order_rl else lanes:
             for note in notes:
@@ -391,12 +429,13 @@ class Render:
                 if stop - start < 16:
                     continue
 
-                plan = [(effect, self._grid_lead_samples(effect, note.tick))
-                        for effect in self.fxdefs[pair_index] if effect is not None]
+                plan = [(effect, self._grid_lead_samples(effect, note.tick),
+                         self._live_assignment(pair_index, slot, effect, start, stop))
+                        for slot, effect in enumerate(self.fxdefs[pair_index]) if effect is not None]
                 if not plan:
                     continue
 
-                lead_start = max(0, start - max(snap for _effect, snap in plan))
+                lead_start = max(0, start - max(snap for _effect, snap, _assignment in plan))
                 if args.fx_chain_overlap:
                     source_left, source_right = self.left, self.right
                 else:
@@ -404,11 +443,19 @@ class Render:
                 work_left, work_right = _copies(source_left, source_right, lead_start, stop)
 
                 wrote = False
-                for effect, snap in plan:
+                for effect, snap, assignment in plan:
                     offset = max(0, start - snap) - lead_start
+                    if wrote:
+                        # The pair's second effect reads the first one's output, and the source past its end.
+                        source_left, source_right = _copies(source_left, source_right, 0, None)
+                        source_left[lead_start:stop], source_right[lead_start:stop] = work_left, work_right
                     lookahead = (source_left, source_right, lead_start + offset)
-                    rendered = self.apply_button_effect(
-                        *_copies(work_left, work_right, offset, None), effect, note.tick, lookahead=lookahead)
+                    piece = _copies(work_left, work_right, offset, None)
+                    if assignment is None:
+                        rendered = self.apply_button_effect(*piece, effect, note.tick, lookahead=lookahead)
+                    else:
+                        rendered = self._render_swept(*piece, effect, note.tick, lead_start + offset,
+                                                      assignment, self.param_sweep, lookahead)
                     name = FX_NAMES.get(int(effect[0]), "?")
                     if rendered is None:
                         self.skipped[name] += 1
@@ -421,15 +468,22 @@ class Render:
                         self.snapped[key] += 1
                 if wrote:
                     skip = start - lead_start
-                    self.left[start:stop], self.right[start:stop] = work_left[skip:], work_right[skip:]
+                    heard = heard_from[start:stop] <= start
+                    if args.fx_chain_overlap:
+                        heard[:] = True
+                    heard_from[start:stop][heard] = start
+                    for channel, wet in ((self.left, work_left), (self.right, work_right)):
+                        channel[start:stop][heard] = wet[skip:][heard]
+
+    def _live_assignment(self, pair_index, slot, effect, start, stop):
+        if self.param_sweep is None:
+            return None
+        assigns = self.param_assigns.get(pair_index, [])
+        if slot < len(assigns) and 0 < assigns[slot][0] < len(effect) and self.param_sweep[1][start:stop].any():
+            return assigns[slot]
+        return None
 
     def apply_auto_tab(self):
-        sweep = not self.args.no_param_assign_sweep
-        assign_table = parse_param_assign(self.sec) if sweep else {}
-        sweep_value = sweep_active = None
-        if sweep:
-            sweep_value, sweep_active = param_sweep_curve(self.chart, self.n)
-
         for start_tick, length, pair_id in parse_auto_tab(self.sec, self.tl):
             pair_index = pair_id - 2
             if length <= 0 or pair_index < 0 or pair_index >= len(self.fxdefs):
@@ -437,22 +491,16 @@ class Render:
             start, stop = self._sample_range(start_tick, start_tick + length)
             if stop - start < 16:
                 continue
-            assigns = assign_table.get(pair_index, [])
             for slot, effect in enumerate(self.fxdefs[pair_index]):
                 if effect is None:
                     continue
                 name = FX_NAMES.get(int(effect[0]), "?")
-                assignment = None
-                if sweep and slot < len(assigns):
-                    param_index = assigns[slot][0]
-                    if 0 < param_index < len(effect) and np.any(sweep_active[start:stop]):
-                        assignment = assigns[slot]
-
+                assignment = self._live_assignment(pair_index, slot, effect, start, stop)
                 if assignment is None:
                     self._apply_borrowed_effect(effect, name, start_tick, start, stop)
                 else:
                     self._apply_borrowed_effect_swept(effect, name, start_tick, start, stop, assignment,
-                                         (sweep_value, sweep_active))
+                                                       self.param_sweep)
 
     def _apply_borrowed_effect(self, effect, name, start_tick, start, stop):
         left, right = self.left, self.right
@@ -468,58 +516,58 @@ class Render:
 
     def _apply_borrowed_effect_swept(self, effect, name, start_tick, start, stop, assignment, sweep):
         left, right = self.left, self.right
-        sweep_value, sweep_active = sweep
-        param_index, low, high = assignment
+        rendered = self._render_swept(*_copies(left, right, start, stop), effect, start_tick, start,
+                                      assignment, sweep, (left, right, start))
+        if rendered is None:
+            self.skipped[name] += 1
+            return
+        left[start:stop], right[start:stop] = self.quantize_stereo(rendered)
+        self.applied["%s (AUTO TAB sweep)" % name] += 1
 
-        def swept_blocks():
-            for block_start in range(start, stop, PARAM_ASSIGN_BLOCK):
-                block_end = min(block_start + PARAM_ASSIGN_BLOCK, stop)
-                active = sweep_active[block_start:block_end]
-                value = None
-                if np.any(active):
-                    position = float(np.mean(sweep_value[block_start:block_end][active]))
-                    value = low + (high - low) * max(0.0, min(1.0, position))
-                yield block_start, block_end, value
+    def _render_swept(self, left, right, effect, tick, first, assignment, sweep, lookahead):
+        param_index, low, high = assignment
+        position, active = (curve[first:first + left.size] for curve in sweep)
+        counter = self.flanger_counter
+
+        def render(value):
+            self.flanger_counter = counter
+            fixed = list(effect)
+            fixed[param_index] = value
+            return self.apply_button_effect(left.copy(), right.copy(), fixed, tick, lookahead=lookahead)
+
+        if int(effect[0]) == 13 and param_index == 2 and effect[3] == 1.0 and not self.args.no_pitch_speed:
+            semitones = np.where(active, low + (high - low) * np.clip(position, 0.0, 1.0), effect[2])
+            if not semitones.any():
+                return left, right
+            return FX.fx_pitch_glide(left, right, effect[1] * self.args.mix_scale, semitones, lookahead)
+
+        starts = np.arange(0, left.size, PARAM_ASSIGN_BLOCK)
+        live = np.add.reduceat(active, starts, dtype=np.int64)
+        level = np.add.reduceat(np.where(active, position, 0.0), starts) / np.maximum(live, 1)
+        level = np.clip(level, 0.0, 1.0)
 
         if param_index == 1 + MIX_PARAM.get(int(effect[0]), 0):
-            renders = []
-            for mix in (0.0, 100.0):
-                fixed = list(effect)
-                fixed[param_index] = mix
-                rendered = self.apply_button_effect(*_copies(left, right, start, stop), fixed, start_tick,
-                                                    lookahead=(left, right, start))
-                if rendered is None:
-                    self.skipped[name] += 1
-                    return
-                renders.append(rendered)
-            weight = np.full(stop - start, effect[param_index], np.float32)
-            for block_start, block_end, value in swept_blocks():
-                if value is not None:
-                    weight[block_start - start:block_end - start] = value
-            weight = np.clip(weight / 100.0, 0.0, 1.0)
+            values = np.where(live > 0, low + (high - low) * level, effect[param_index])
+            weight = np.clip(np.repeat(values, PARAM_ASSIGN_BLOCK)[:left.size] / 100.0, 0.0, 1.0)
             if int(effect[0]) == 13:
                 weight = FX.pitch_speed_wet(weight)
-            (dry_left, dry_right), (wet_left, wet_right) = renders
-            left[start:stop], right[start:stop] = self.quantize_stereo(
-                (dry_left + weight * (wet_left - dry_left), dry_right + weight * (wet_right - dry_right)))
-            self.applied["%s (AUTO TAB sweep)" % name] += 1
-            return
+            dry, wet = render(0.0), render(100.0)
+            if dry is None or wet is None:
+                return None
+            return tuple(d + weight * (w - d) for d, w in zip(dry, wet))
 
-        any_applied = False
-        for block_start, block_end, value in swept_blocks():
-            block_effect = effect
-            if value is not None:
-                block_effect = list(effect)
-                block_effect[param_index] = value
-            rendered = self.apply_button_effect(*_copies(left, right, block_start, block_end), block_effect,
-                                                start_tick, lookahead=(left, right, block_start))
+        # Each block comes from a render of the whole span at that block's value, so the effect's own clock runs on.
+        # shortcut: values snap to 64 steps to bound the renders; raise it if a slow sweep is heard stepping.
+        values = np.where(live > 0, low + (high - low) * np.round(level * 64.0) / 64.0, effect[param_index])
+        per_sample = np.repeat(values, PARAM_ASSIGN_BLOCK)[:left.size]
+        out = np.empty((2, left.size), np.float32)
+        for value in np.unique(values):
+            rendered = render(value)
             if rendered is None:
-                self.skipped[name] += 1
-                continue
-            left[block_start:block_end], right[block_start:block_end] = self.quantize_stereo(rendered)
-            any_applied = True
-        if any_applied:
-            self.applied["%s (AUTO TAB sweep)" % name] += 1
+                return None
+            chosen = per_sample == value
+            out[0][chosen], out[1][chosen] = rendered[0][chosen], rendered[1][chosen]
+        return out[0], out[1]
 
     def apply_lasers(self):
         args, n = self.args, self.n
@@ -529,9 +577,12 @@ class Render:
         if args.no_laser:
             return peak_knob, peak_disabled
 
+        lanes = []
         for label, points, mirror in (("VOL-L", self.chart.laser[0], False),
                                       ("VOL-R", self.chart.laser[1], True)):
             segs = laser_segments(points, mirror)
+            lane_knob = np.zeros(n, np.float32)
+            lanes.append((label, segs, lane_knob))
             for seg in segs:
                 start, stop = self._sample_range(seg.start_tick, seg.end_tick)
                 if stop <= start:
@@ -543,12 +594,17 @@ class Render:
                 else:
                     ramp = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False,
                                        dtype=np.float32)
-                np.maximum(peak_knob[start:stop], ramp, out=peak_knob[start:stop])
+                lane_knob[start:stop] = ramp
                 if seg.tab_index != 0:
                     peak_disabled[start:stop] = True
 
+        np.maximum(lanes[0][2], lanes[1][2], out=peak_knob)
+        left_drives = knob_owner(lanes[0][2], lanes[1][2])
+        for (label, segs, _knob), drives in zip(lanes, (left_drives, ~left_drives)):
+            if args.laser_chain_overlap:
+                drives = np.ones(n, bool)
             for run in self._group_into_runs(segs):
-                self._apply_laser_run(run, label, chain)
+                self._apply_laser_run(run, label, chain, drives)
         return peak_knob, peak_disabled
 
     @staticmethod
@@ -562,7 +618,7 @@ class Render:
                 runs.append([seg])
         return runs
 
-    def _apply_laser_run(self, run, label, chain):
+    def _apply_laser_run(self, run, label, chain, drives):
         args, tl = self.args, self.tl
         tab_index = run[0].tab_index
         if tab_index >= 6 or (tab_index > 0 and tab_index - 1 >= len(self.tabdefs)):
@@ -607,7 +663,9 @@ class Render:
             right[start:stop] = self.quantize_stage(
                 right[start:stop] + rendered[1] - self.dry_right[start:stop])
         else:
-            left[start:stop], right[start:stop] = self.quantize_stereo(rendered)
+            mask = drives[start:stop]
+            for channel, wet in zip((left, right), self.quantize_stereo(rendered)):
+                channel[start:stop][mask] = wet[mask]
         self.applied["%s (%s)" % (name, label)] += 1
 
     def paramq_knob(self, peak_knob, peak_disabled):
@@ -710,6 +768,8 @@ class Render:
 
     def apply_chain(self, folder):
         args = self.args
+        self.param_assigns = parse_param_assign(self.sec)
+        self.param_sweep = None if args.no_param_assign_sweep else param_sweep_curve(self.chart, self.n)
         if not args.no_fx:
             self.apply_fx_buttons()
         if not args.no_auto_tab:

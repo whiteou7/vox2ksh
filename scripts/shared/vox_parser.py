@@ -164,7 +164,7 @@ class LaserPoint:
     curve_type: int
     roll_length: int
     cells_per_chain: int
-    unknown_c8: int = 0
+    audio_mode: int = 0
 
 
 @dataclass(slots=True, eq=False)
@@ -207,13 +207,13 @@ def parse_laser_track(sections, tl, tag, version):
         def column(index):
             return int(fields[index]) if len(fields) > index else None
 
-        # v13 inserts one unknown column before the roll length.
+        # v13 inserts the laser's audio mode before the roll length.
         shift = 1 if version >= 13 else 0
         out.append(LaserPoint(
             tick=tl.tick_of_position(fields[0]), pos=pos, node_type=int(fields[2]), roll_type=int(fields[3]),
             effect=int(fields[4]), width=int(fields[5]), curve_type=column(7) or 0,
             roll_length=column(8 + shift) or 0, cells_per_chain=column(9 + shift),
-            unknown_c8=(column(8) or 0) if shift else 0))
+            audio_mode=(column(8) or 0) if shift else 0))
     out.sort(key=lambda p: p.tick)
     return out
 
