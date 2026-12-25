@@ -306,12 +306,25 @@ class VoxChart:
     @cached_property
     def camera(self):
         return {
-            "tilt": parse_camera_segments(self.sec, self.tl, "Tilt"),
-            "cam_rotx": parse_camera_segments(self.sec, self.tl, "CAM_RotX"),
-            "cam_radi": parse_camera_segments(self.sec, self.tl, "CAM_Radi"),
-            "bil_rotz": parse_camera_segments(self.sec, self.tl, "BIL_RotZ"),
+            "tilt": self._camera_segments("Tilt"),
+            "cam_rotx": self._camera_segments("CAM_RotX"),
+            "cam_radi": self._camera_segments("CAM_Radi"),
+            "bil_rotz": self._camera_segments("BIL_RotZ"),
             "tilt_mode": parse_tilt_modes(self.sec, self.tl),
         }
+
+    def _camera_segments(self, control_type):
+        """The rows up to #END POSITION. The game ignores the ones that start there or later, and one that crosses it is cut."""
+        out = []
+        for seg in parse_camera_segments(self.sec, self.tl, control_type):
+            if seg.tick >= self.end_tick:
+                continue
+            if seg.end_tick > self.end_tick:
+                length = self.end_tick - seg.tick
+                seg.end = seg.start + (seg.end - seg.start) * length / seg.length
+                seg.length = length
+            out.append(seg)
+        return out
 
     def _infer_end_tick(self):
         holds = [n.end_tick for track in self.bt + self.fx for n in track]
