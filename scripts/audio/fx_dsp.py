@@ -166,8 +166,11 @@ def fx_peak(L, R, mix, freq, q, block=64):
 
 
 def _knob_curve(knob, nblocks, block):
-    if not knob:
+    # knob is one value per block, or (time, value) pairs.
+    if knob is None:
         return lambda b: 0.0
+    if isinstance(knob, np.ndarray):
+        return lambda b: float(knob[b])
     ts = np.array([k[0] for k in knob], dtype=np.float64)
     vs = np.array([k[1] for k in knob], dtype=np.float64)
     bt = (np.arange(nblocks) * block) / float(SR)
@@ -311,15 +314,13 @@ def fx_laser_peak(L, R, knob=None, block=64, knob_per_block=None,
 
 
 def fx_laser_bitcrush(L, R, mix, rate, knob=None, block=64):
-    # Where the knob stays at 0, the rate last in use holds: the authored one until the knob has moved.
+    # A knob of NaN keeps the rate last in use: the authored one until the knob has moved.
     rate = int(rate)
     nb = (L.size + block - 1) // block
     kv = _knob_curve(knob, nb, block)
-    times, values = np.array(knob or [(0.0, 0.0)] * 2, np.float64).T
     outL, outR = L.copy(), R.copy()
     for bi, (i, j) in enumerate(blocks(L.size, block)):
-        after = min(max(int(np.searchsorted(times, i / float(SR))), 1), times.size - 1)
-        if values[after - 1] != 0.0 or values[after] != 0.0:
+        if knob is not None and not math.isnan(kv(bi)):
             rate = int(clampf(kv(bi) * INV_127, 0.0, 1.0) * 29.0 + 1.0)
         outL[i:j], outR[i:j] = fx_bitcrush(L[i:j], R[i:j], mix, rate, block=block)
     return outL, outR

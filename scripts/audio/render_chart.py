@@ -146,8 +146,8 @@ def knob_owner(left_knob, right_knob):
 class LaserPiece(NamedTuple):
     start: int
     stop: int
-    start_knob: float
-    end_knob: float
+    start_knob: int
+    end_knob: int
     tab_index: int
 
 
@@ -172,8 +172,9 @@ def merged_laser(chart, n):
         for start, stop, seg in spans:
             edges = np.flatnonzero(np.diff(drives[start:stop].astype(np.int8), prepend=0, append=0))
             slope = (seg.end_knob - seg.start_knob) / (stop - start)
-            pieces += [LaserPiece(start + a, start + b, seg.start_knob + slope * a, seg.start_knob + slope * b,
-                                  seg.tab_index) for a, b in edges.reshape(-1, 2).tolist()]
+            pieces += [LaserPiece(start + a, start + b, int(seg.start_knob + slope * a + 0.5),
+                                  int(seg.start_knob + slope * b + 0.5), seg.tab_index)
+                       for a, b in edges.reshape(-1, 2).tolist()]
     return sorted(pieces), np.maximum(*knobs), active
 
 
@@ -187,6 +188,12 @@ def tab_runs(pieces):
     return runs
 
 
+def piece_at(pieces, positions, closed=True):
+    # The first piece that ends at or after each position, or the last piece.
+    at = np.searchsorted([piece.stop for piece in pieces], positions, side="left" if closed else "right")
+    return np.minimum(at, len(pieces) - 1)
+
+
 def sweep_levels(pieces, positions, closed=True):
     """Which pieces of a sweep apply at these samples, and the knob there from 0 to 1.
 
@@ -195,14 +202,12 @@ def sweep_levels(pieces, positions, closed=True):
     (closed=False) wants the piece the sample is in.
     """
     starts, stops, low, high, tabs = np.array(pieces, np.float64).T
-    at = np.searchsorted(stops, positions, side="left" if closed else "right")
-    inside = at < len(pieces)
-    at = np.minimum(at, len(pieces) - 1)
+    at = piece_at(pieces, positions, closed)
     elapsed = np.maximum(positions - starts[at], 0.0)
     level = (low[at] + (high[at] - low[at]) * elapsed / np.maximum(stops[at] - starts[at], 1.0)) / KNOB_MAX
     live = tabs[at] == PARAM_SWEEP_EFFECT
     if not closed:
-        live &= inside & (positions >= starts[at])
+        live &= (positions >= starts[at]) & (positions < stops[at])
     return live, level
 
 
@@ -482,7 +487,7 @@ class Render:
         return first, min(kept, self.n), min(first - (first - stop) // block * block, self.n)
 
     def _sweep_pieces(self, span):
-        # The lasers over a span, cut to it, if one of them has C4 = 6. Knobs are whole numbers here.
+        # The lasers over a span, cut to it, if one of them has C4 = 6.
         if self.args.no_param_assign_sweep:
             return None
         cut = []
@@ -491,10 +496,9 @@ class Render:
             if piece.start >= span.stop or piece.stop < span.start or not known:
                 continue
             start, stop = max(span.start, piece.start), min(span.stop, piece.stop)
-            low, high = int(piece.start_knob + 0.5), int(piece.end_knob + 0.5)
-            slope = (high - low) / (piece.stop - piece.start)
-            cut.append(LaserPiece(start, stop, low + int(slope * (start - piece.start)),
-                                  low + int(slope * (stop - piece.start)), piece.tab_index))
+            slope = (piece.end_knob - piece.start_knob) / (piece.stop - piece.start)
+            cut.append(LaserPiece(start, stop, piece.start_knob + int(slope * (start - piece.start)),
+                                  piece.start_knob + int(slope * (stop - piece.start)), piece.tab_index))
         return cut if any(piece.tab_index == PARAM_SWEEP_EFFECT for piece in cut) else None
 
     def render_spans(self, out, spans, label, sweep=False, swept_only=False):
@@ -597,8 +601,12 @@ class Render:
                 first = max(0, start - FILTER_MARGIN)
                 kept = first + block
                 last = kept - (start - stop - 2 * FILTER_MARGIN) // block * block
-            knob = [((sample - first) / float(SR), value) for piece in run
-                    for sample, value in ((piece.start, piece.start_knob), (piece.stop, piece.end_knob))]
+            # The knob keeps moving past the run's end, to the end of the last block.
+            positions = np.arange(first, last, block)
+            knob = np.clip(sweep_levels(run, positions)[1], 0.0, 1.0) * KNOB_MAX
+            if int(effect[0]) == 3:
+                resting = np.array([piece.start_knob == piece.end_knob == 0 for piece in run])
+                knob[resting[piece_at(run, positions)]] = np.nan
             rendered = self.apply_laser_effect(*source[:, first:last], effect, knob)
             name = TAB_NAMES.get(int(effect[0]), "?")
             if rendered is None:
