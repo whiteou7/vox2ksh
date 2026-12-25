@@ -7,7 +7,8 @@ A short version of [`audio_engine.md`](audio_engine.md) for readers with no DSP 
 When you hold an FX button or turn a knob, the game changes the song's audio live. There is one music file per song and no pre-recorded effect sounds. The goal here is to copy the exact math.
 
 * Audio is a list of numbers, 44,100 per second per channel. The game keeps them as 16-bit integers (-32768 to 32767), not -1 to 1. A few effects add a fixed amount rather than multiplying, so scaling to -1..1 breaks them.
-* The game works in blocks (64 to 256 samples) and recalculates effect settings once per block, so block size slightly changes the output.
+* The game renders the whole song with effects while it loads, in blocks of 512 samples. It recalculates effect settings once per block.
+* Everything it renders this way is 1.2 times louder than the bare song, so pressing a button or turning a knob raises the volume a little.
 * Almost every effect blends dry and wet: `result = (1 - mix) * dry + mix * wet`. `mix` is the first number in the chart's effect definition (e.g. `90.00`).
 
 ## How the recipe was found
@@ -20,22 +21,24 @@ The constant `0.00014247585` is 2pi / 44100, which marks a filter and confirms t
 
 ## Signal path
 
-Song `.s3v` to a block copied into float scratch (left and right separate), then the effect, then dry/wet blend and clip to 16-bit, then interleaved output. The game's copy step zeros both channels when the left sample is exactly 0. That's probably a bug, and we don't copy it.
+Song `.s3v`, made 1.2 times louder, to a block copied into float scratch (left and right separate), then the effect, then dry/wet blend and clip to 16-bit, then interleaved output. The game's copy step zeros both channels when the left sample is exactly 0. That's probably a bug, and we don't copy it.
 
 ## The effects
 
-13 FX-button effects and 3 laser effects.
+14 FX-button effects and 3 laser effects.
 
 * Retrigger / Echo: repeats a short slice `count` times, each repeat quieter by `feedback`. `gate` is the fraction of each slice that sounds, `release` fades its end. Slice length is in beats: `seconds = beats * 60 / BPM`.
 * Gate: steps through a 16-slot volume table. The default `[32, 4, 32, 4, ...]` times `0.0322` gives alternating 1.03 and 0.13.
 * Bit Crusher: sample-and-hold. It freezes one sample and repeats it `rate` times, with no bit-depth reduction. The counter restarts each block, so output depends on block size.
 * Tape Stop: plays buffered audio back progressively slower while fading to zero. Duration is in seconds.
-* Tape Stop Ex: the opposite. After a preroll it starts slow and quiet and speeds up to full volume. Times are in beats. Read as seconds, the preroll outlasts the note and the effect silently does nothing. How quiet it starts is still fitted, not read from the game.
+* Tape Stop Ex: slows down and fades like Tape Stop, waits in silence, then speeds back up and meets the song where it would have been. Times are in beats.
 * Side Chain: a repeating volume envelope (drop over `attack`, hold, climb over `release`), not a real sidechain.
-* Flanger: mixes in a copy delayed by 0.1 to 3 ms with a swaying delay. The right channel's sweep is a quarter cycle behind. Can stack passes.
+* Flanger: mixes in a copy delayed by 0.1 to 3 ms with a swaying delay. The right channel's sweep is a quarter cycle behind. Can stack passes. The sway never restarts: each flanger hold picks up where the previous one left off.
 * Low pass / High pass: standard RBJ cookbook biquads with cutoff and Q. After the blend the output is multiplied by `1 - Q * 0.04`, which is why high-resonance sweeps get slightly quieter.
 * Wobble: a low, high or band pass whose cutoff swings between two frequencies. Shapes: ramp up, ramp down, sine, triangle, square. Sine and triangle sweep logarithmically.
-* Pitch Shift: grain-based; see `audio_engine.md` for current status.
+* Pitch Shift: finds the length of one wave cycle, repeats or drops one cycle, then plays the result faster or slower so it fits again.
+* Pitch & Speed: splits the sound into frequencies, moves them, and puts them back together (a phase vocoder). It can change speed and pitch separately.
+* Excerpt: mixes in a piece from elsewhere in the song. One chart uses it.
 
 ## Laser effects
 
@@ -83,11 +86,9 @@ There is no `setVolume(slam, 0.55)` in the code. Each sound file has a 32-byte h
 
 Chips are 7.8 dB below the slam. The game's output stage (`CGainWithHardLimiter`) just multiplies and clips, so the game clips too.
 
-### Unexplained 2 dB
+### How loud the samples are
 
-Measured against the cabinet recording, the slam fits best at about 0.69, not 0.55. Only the slam-to-music balance can be measured, so either the slam is 2 dB louder or the music is 2 dB quieter than assumed. Ruled out: a per-bank volume, the music duck failing to reset, overlapping slams stacking, and another DLL owning the mixer. Keeping the music ducked fits 0.52 to 0.55 but makes the render worse overall. The loader converts dB twice and files the second result in a list whose readers were never followed; that's the lead.
-
-`--se-trim 1.2` (default) covers this gap. `1.0` gives exactly what the files say. If the cause is found, it should become 1.0. `--slam-gain` and `--se-gain` override file volume and trim outright.
+In videos of the current game, the chips play at the level in the file header. Recordings of older versions have them about 1.3 times louder. `--se-trim` scales them: `1.0` (default) is the header level, and `1.3` matches the older recordings. `--slam-gain` and `--se-gain` override file volume and trim outright.
 
 ## Default laser sound: the DirectSound ParamEq
 
@@ -145,7 +146,6 @@ Needs `numpy` (`scipy` optional, faster) and ffmpeg. `-d` is `1n`, `2a`, `3e`, `
 
 ## Limits
 
-* Not sample-exact. That would need the cabinet's block size.
 * Perfect play is assumed. The real game only applies an effect while the button is held.
-* A lasers-borrowing-button-effects mode is implemented but off by default; it helps on some songs and hurts on others.
-* The keyframed composite effect isn't implemented: it stores time/value checkpoints, but what the value controls is unknown.
+* Tempo changes in the middle of a held note only affect Gate, Flanger and Wobble.
+* What picks the slam sound in the game hasn't been found. Every chart measured uses the first one.
