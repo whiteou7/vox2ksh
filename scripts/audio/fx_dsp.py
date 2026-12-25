@@ -402,34 +402,33 @@ def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64):
     return ((1.0 - m) * L + m * L * g).astype(np.float32), ((1.0 - m) * R + m * R * g).astype(np.float32)
 
 
+def _tape_index(count, position, span, speed):
+    # Read positions of a tape that slows from full speed over span samples.
+    index = np.empty(count, np.int64)
+    phase = 0.0
+    for i in range(count):
+        if phase < 1.0:
+            phase += position * speed / span + 1.0
+            position += 1
+        index[i] = position
+        phase -= 1.0
+    return index
+
+
 def fx_tapestop(L, R, mix, speed, dur_sec, block=64):
     m = mixof(mix)
     speed = clampf(float(speed), 1.0, 10.0)
-    dur = clampf(float(dur_sec), 0.1, 2.0)
-    total = dur * SR
-    step = 1.0 / total
-
-    n = L.size
-    outL, outR = L.copy(), R.copy()
-    idx = 0
-    frac = 0.0
-    written = 0
-    for i in range(n):
-        if written + 1 >= total:
-            outL[i] = (1.0 - m) * L[i]
-            outR[i] = (1.0 - m) * R[i]
-            continue
-        if frac < 1.0:
-            before = idx
-            idx += 1
-            frac += before * step * speed + 1.0
-        env = 1.0 - written * step
-        s = min(idx, n - 1)
-        outL[i] = (1.0 - m) * L[i] + m * L[s] * env
-        outR[i] = (1.0 - m) * R[i] + m * R[s] * env
-        written += 1
-        frac -= 1.0
-    return outL, outR
+    total = clampf(float(dur_sec), 0.1, 2.0) * SR
+    # The end is tested once per block, so the block that would cross it is already silent.
+    live = min(L.size, (math.ceil(total / block) - 1) * block)
+    index = _tape_index(live, -1, total, speed)
+    env = 1.0 - np.arange(live) / total
+    out = []
+    for x in (L, R):
+        y = (1.0 - m) * x
+        y[:live] += m * x[index] * env
+        out.append(y.astype(np.float32))
+    return tuple(out)
 
 
 TAPESTOP_EX_FLOOR = 0.5
