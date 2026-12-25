@@ -715,6 +715,28 @@ def fx_pitchshift(L, R, mix, amount, block=512, lookahead=None, restarts=()):
     return out[0], out[1]
 
 
+def fx_excerpt(L, R, piece, wet, dry, flags, pan, freq, q):
+    # Mixes piece, taken from elsewhere in the song, over L and R. The sum wraps at 16 bits.
+    flags = int(flags)
+    kind = {1: "lpf", 2: "hpf"}.get(flags // 1000 % 10)
+    if kind:
+        piece = [np.trunc(np.clip(x, -32768.0, 32767.0))
+                 for x in filter_blocked(*piece, kind, 100.0, lambda b: freq, q, max(L.size, 1))]
+    if flags // 100 % 10 == 1:
+        wet, dry = clampf(wet, 0.0, 200.0), clampf(dry, 0.0, 200.0)
+    else:
+        wet, dry = clampf(wet, 0.0, 100.0), clampf(100.0 - wet, 0.0, 100.0)
+    p = clampf(pan, 0.0, 1.0)
+    if p <= 0.5:
+        ll, rl, lr, rr = p + 0.5, 0.5 - p, 0.0, 2.0 * p
+    else:
+        ll, rl, lr, rr = 2.0 - 2.0 * p, 0.0, p - 0.5, 1.5 - p
+    left, right = piece
+    mixed = (wet * 0.01 * (ll * left + rl * right) + dry * 0.01 * L,
+             wet * 0.01 * (lr * left + rr * right) + dry * 0.01 * R)
+    return tuple(((np.trunc(x) + 32768.0) % 65536.0 - 32768.0).astype(np.float32) for x in mixed)
+
+
 # Pitch & Speed's phase vocoder. Phases are 32-bit fractions of a turn, frequencies the same per sample.
 VOC_FRAME = 2048
 VOC_HOP = VOC_FRAME // 4

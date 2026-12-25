@@ -22,7 +22,7 @@ FX_NAMES = {
     1: "Retrigger", 2: "Gate", 3: "Flanger", 4: "TapeStop", 5: "SideChain",
     6: "Wobble", 7: "BitCrusher", 8: "Echo(RetriggerEx)", 9: "PitchShift",
     10: "TapeStopEx", 11: "LowPassFilter", 12: "HighPassFilter",
-    13: "PitchSpeed",
+    13: "PitchSpeed", 14: "Excerpt",
 }
 TAB_NAMES = {1: "LowPassFilter", 2: "HighPassFilter", 3: "BitCrusher"}
 
@@ -365,7 +365,7 @@ class Render:
 
     # -- effects ----------------------------------------------------------
 
-    def apply_button_effect(self, left, right, effect, start, first, lookahead):
+    def apply_button_effect(self, left, right, effect, start, first, lookahead, out):
         # Runs one effect from sample `first`; the note itself starts at `start`. A parameter given as an
         # array holds one value per block.
         args, block = self.args, self.args.block
@@ -425,7 +425,24 @@ class Render:
             return FX.fx_laser_hpf(left, right, *params[:4], block=block, **resonance)
         if effect_id == 13 and not args.no_pitch_speed:
             return FX.fx_pitch_speed(left, right, *params[:3], block=block, lookahead=lookahead)
+        if effect_id == 14:
+            wet, dry, flags, position, pan, freq, q = params[:7]
+            backwards = int(flags) // 10 % 10 == 1
+            index = self._excerpt_start(int(flags) % 10, position, start) \
+                + np.arange(left.size) * (-1 if backwards else 1)
+            inside = (index >= 0) & (index < self.n)
+            piece = [np.where(inside, full[np.clip(index, 0, self.n - 1)], 0.0) for full in lookahead[:2]]
+            return FX.fx_excerpt(*out[:, first:first + left.size], piece, wet, dry, flags, pan, freq, q)
         return None
+
+    def _excerpt_start(self, unit, position, start):
+        if position < 0.0:
+            return start
+        if unit == 0:
+            measure = max(int(position) - 1, 0)
+            tick = self.tl.measure_start_tick(measure) + position % 1.0 * self.tl.measure_length(measure)
+            return int(self.tl.seconds_at(tick) * SR)
+        return int(position * SR) if unit == 1 else 0
 
     def apply_laser_effect(self, left, right, effect, knob):
         args = self.args
@@ -449,7 +466,7 @@ class Render:
         Effects run in whole blocks, so most carry on past the note's end.
         """
         block, effect_id = self.args.block, int(effect[0])
-        if effect_id == 13:
+        if effect_id in (13, 14):
             return start, start, stop
         if effect_id in (11, 12):
             # The filters' first block only settles them.
@@ -495,7 +512,7 @@ class Render:
                     continue
                 first, kept, last = self._block_range(effect, start, stop, pieces is not None)
                 source = self.boosted if slot == 0 else out
-                run = (*source[:, first:last], effect, start, first, (*source, first))
+                run = (*source[:, first:last], effect, start, first, (*source, first), out)
                 assignment = assigns[slot] if pieces and slot < len(assigns) else (0, 0.0, 0.0)
                 if 0 < assignment[0] < len(effect):
                     rendered = self._render_swept(*run, pieces, *assignment)
@@ -511,7 +528,7 @@ class Render:
                 if first < start and int(effect[0]) in GRID_LOCKED:
                     self.snapped[key] += 1
 
-    def _render_swept(self, left, right, effect, start, first, lookahead, pieces, param_index, low, high):
+    def _render_swept(self, left, right, effect, start, first, lookahead, out, pieces, param_index, low, high):
         # The laser sets one parameter, read at the first sample of each block.
         block, effect_id = self.args.block, int(effect[0])
         # Pitch & Speed reads its mix at every sample.
@@ -525,7 +542,7 @@ class Render:
             fixed = list(effect)
             fixed[param_index] = value
             return self.apply_button_effect(left[a:b], right[a:b], fixed, start, first + a,
-                                            (*lookahead[:2], first + a))
+                                            (*lookahead[:2], first + a), out)
 
         if (effect_id == 3 and param_index < 5) or (effect_id == 9 and param_index == 2) \
                 or effect_id == 13:
