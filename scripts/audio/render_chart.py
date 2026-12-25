@@ -880,12 +880,10 @@ def build_arg_parser():
                     help="override the level for FX chip samples. By default each "
                          "sample uses the gain in its own S3V0 header (-13.00 dB "
                          "-> 0.2239 for general_sampler[2..13]) times --se-trim")
-    ap.add_argument("--se-trim", type=float, default=1.2,
-                    help="global multiplier on every header-derived SE gain "
-                         "(default %(default)g). This is the one fudge factor left: "
-                         "the headers put the slam at 0.5513 but the capture fits "
-                         "best at ~0.69, and the ~2 dB between them is unexplained "
-                         "(specs/audio_engine.md 6.1.4). Set 1.0 to hear exactly what the files say")
+    ap.add_argument("--se-trim", type=float, default=1.0,
+                    help="multiplier on every gain read from the sample files "
+                         "(default %(default)g, the level the current game plays; recordings "
+                         "of older versions sit nearer 1.3, see specs/audio_engine.md 6.1.4)")
     ap.add_argument("--peak-delay", type=float, default=PEAK_DELAY,
                     help="seconds the knob value lags before it reaches the device "
                          "ParamEq (default %g, the engine's queue threshold)"
