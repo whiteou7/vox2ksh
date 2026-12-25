@@ -222,19 +222,38 @@ def parse_laser_track(sections, tl, tag, version):
     return out
 
 
-def control_rows(sections, control_type, min_fields):
+def control_rows(sections, control_types, min_fields):
     for line in sections.get("#SPCONTROLER", []) + sections.get("#LOCKED_SPCONTROLER", []):
         fields = line.split()
-        if len(fields) >= min_fields and fields[1] == control_type:
+        if len(fields) >= min_fields and fields[1] in control_types:
             yield fields
 
 
+# Realize's C2 and its built-in values at -1, 0 and 1
+REALIZED_CONTROLS = {"CAM_Radi": ("3", (103.12, 60.12, 110.12)), "CAM_RotX": ("4", (1.157, 0.72, 1.567))}
+
+
 def parse_camera_segments(sections, tl, control_type):
+    """CAM_RotX values come out in radians and CAM_Radi ones in distance units, both relative to the built-in 0 position."""
+    realize_id, curve = REALIZED_CONTROLS.get(control_type, (None, None))
+    neutral = curve[1] if curve else 0.0
+
+    def value(field):
+        x = float(field.lstrip("d"))
+        if curve is None:
+            return x
+        low, mid, high = curve
+        return mid - neutral + (high - low) / 2 * x + ((high + low) / 2 - mid) * x * x
+
     out = []
-    for fields in control_rows(sections, control_type, 6):
+    for fields in control_rows(sections, (control_type, "Realize"), 6):
+        if fields[1] == "Realize":
+            if fields[2] == realize_id and len(fields) > 6:
+                curve = tuple(float(field) for field in fields[4:7])
+            continue
         node_type = int(float(fields[6].lstrip("d"))) if len(fields) > 6 else 0
         out.append(CameraSeg(*tl.tick_and_length(fields[0], int(float(fields[3]))),
-                             float(fields[4].lstrip("d")), float(fields[5].lstrip("d")), node_type, int(float(fields[2]))))
+                             value(fields[4]), value(fields[5]), node_type, int(float(fields[2]))))
     out.sort(key=lambda s: s.tick)
     return out
 
@@ -244,7 +263,7 @@ def parse_scroll_stops(sections, tl, end_tick):
     changes = []
     for fields in (line.split() for line in sections.get("#BPM INFO", [])):
         changes.append((tl.tick_of_position(fields[0]), "pause", len(fields) > 2 and fields[2].endswith("-")))
-    for fields in control_rows(sections, "ManualSpeed", 5):
+    for fields in control_rows(sections, ("ManualSpeed",), 5):
         changes.append((tl.tick_of_position(fields[0]), "speed", float(fields[4].lstrip("f")) == 0.0))
     changes.sort(key=lambda change: change[0])
 
@@ -261,12 +280,12 @@ def parse_scroll_stops(sections, tl, end_tick):
 
 def parse_hidden_bars(sections):
     """Measures whose bar line BAROFF hides and BAR doesn't add back."""
-    switches = sorted((parse_position(fields[0])[0], fields[4] == "ON") for fields in control_rows(sections, "BAROFF", 5))
+    switches = sorted((parse_position(fields[0])[0], fields[4] == "ON") for fields in control_rows(sections, ("BAROFF",), 5))
     hidden = set()
     for (start, off), (stop, _off) in zip(switches, switches[1:] + [(TABLE_MEASURES, False)]):
         if off:
             hidden.update(range(start, stop))
-    return hidden - {parse_position(fields[0])[0] for fields in control_rows(sections, "BAR", 2)}
+    return hidden - {parse_position(fields[0])[0] for fields in control_rows(sections, ("BAR",), 2)}
 
 
 def parse_tilt_modes(sections, tl):

@@ -428,8 +428,8 @@ def _collapse_equal_runs(items):
     return out
 
 
-ROTX_TO_ZOOM_TOP = 140.0
-RADI_TO_ZOOM_BOTTOM = -125.0
+ROTX_TO_ZOOM_TOP = 630.0
+RADI_TO_ZOOM_BOTTOM = -2.7
 
 
 def compute_zoom_events(chart, rotx_scale=ROTX_TO_ZOOM_TOP, radi_scale=RADI_TO_ZOOM_BOTTOM):
