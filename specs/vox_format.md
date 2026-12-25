@@ -74,7 +74,14 @@ Listed in order of appearance.
 
 ### `#FORMAT VERSION`
 
-Single integer denoting the VOX version. The game loads 6 to 13; versions 6 to 9 go through a separate, older parser that this document does not cover.
+Single integer denoting the VOX version. The game loads 6 to 13. No chart in the current data is older than 10.
+
+Versions 6 to 9 go through a separate, older parser. It reads the same rows with these differences:
+
++ Sections it knows: `#BEAT INFO`, `#BPM INFO`, `#TILT MODE INFO`, `#LYRIC INFO`, `#END POSITION`, `#TAB EFFECT INFO`, `#FXBUTTON EFFECT INFO`, `#TAB PARAM ASSIGN INFO`, `#REVERB PARAM INFO`, `#TRACK1` to `#TRACK9`, `#TRACK AUTO TAB` and `#SPCONTROLER`. Everything else is skipped, including `#BEAT RESOLUTION`.
++ Laser rows stop at C5 (position, node type, roll type, filter, range). Positions are 0 - 127 with 63 and 64 both the exact centre.
++ BT and FX rows are C0 to C2. On an FX hold, effect `255` means none and `254` is effect 14.
++ `#TAB EFFECT INFO` rows are the effect type and four numbers.
 
 ### (v12) `#BEAT RESOLUTION`
 
@@ -378,6 +385,7 @@ Control types that do something:
     + Sets what the -1 to 1 scale of another control means. C2 picks the control: `3` is `CAM_Radi` (a distance), `4` is `CAM_RotX` (an angle in radians).
     + C4, C5 and C6 are the real values at -1, 0 and 1. Values in between follow the parabola through those three points, so the scale isn't linear. C3 and C7 are unused.
     + It applies to the C4 and C5 of the rows after it in the file, except values with a prefix.
+    + 0.72 and 60.12 are the resting camera of the game. A `Realize` row with another middle value moves the lane even at 0.
     + Without a `Realize` row the three values are 103.12, 60.12, 110.12 for `CAM_Radi` and 1.157, 0.720, 1.567 for `CAM_RotX`. Practically every chart has both rows.
 + `AIRL_ScaX`/`AIRR_ScaX`: how wide lasers are drawn. C5 is the width multiplier for lasers with range `1` (`AIRL_ScaX`) and range `2` (`AIRR_ScaX`). The names suggest left and right, but both rows apply to both lasers. A laser uses the last row at or before its start. Charts set 1.00 and 2.00; one April Fools chart goes up to 5.00.
 + `BIL_RotZ`: rotates the lane and judgement line around the camera (or vice versa). Mostly in April Fools charts.
@@ -399,14 +407,17 @@ Control types that do something:
     + `EXBG`: background animation. C5: label to play. C6: `RECURSIVE` (or `0`) or `NONRECURSIVE` (or `1`), whether nested clips play it too.
     + `EXBGTEX`: swaps the pictures on a running background, such as the messages in EXCEED April Fools MXM. C5/C6: which ones.
     + `EXMC_LABEL`: plays a label on one clip of the background. C5: two 16-bit numbers in hexadecimal that pick the clip. C6: label.
-    + `EXMC_PARAM`: moves a parameter of one such clip from C6 to C7 over C3. C5 as above.
+    + `EXMC_PARAM`: moves one such clip between two of its labels over C3. C5: two 16-bit numbers in hexadecimal, the background (from 1) and the entry in that background's own list of clips (from 0), which also names the two labels. C6/C7: start and end as a fraction of the way from the first label to the second. C2 has no effect.
     + `LIVE2D`: animation of Live2D backgrounds. C5: Live2D motion name.
     + `LANECOL`: tints the lane. C5: ARGB colour `xAARRGGBB` in hexadecimal.
     + `LANECLEARCOL`: colour and opacity of the lane area shading that appears when the lane texture is hidden by `LaneY`. C5: ARGB colour as above. The game halves red, green and blue and keeps alpha. The shading is fully transparent until the first row.
     + `SE`: triggers a sound effect. C5: name of the sample.
-    + `SE2`: the same with more settings in C2, C6 and C7.
+    + `SE2`: the same with a playback area in C6 (`PLAY_IIDX_AREA_BIG` in charts) and a volume in C7 (`1.0` is what `SE` uses). C2 = `1` turns on one more option of the sound call; charts leave it at `0`.
     + `DISABLE_PRE_EFFECT_LINE`: hides the guide line shown ahead of a laser, for lasers that start within C3 cells of the row.
-    + `FRAME`, `SIDEBG`, `NEMSYS` and `RENDER_PRESET`: drive the scenery of single songs.
+    + `FRAME`: plays an animation of the HUD. C5 picks it: `1` to `5` slide parts of it out (`hud1_out` to `hud5_out`), `6` and `7` are `hud_harf` and `hud_harf_out`, `8` is `hud_feint`, `9` is `hud_return` and `10` and `11` are `hud_harf2` and `hud_harf2_out`. Any other number plays `hud_in`.
+    + `SIDEBG`: changes the side background. C5: picture, from 0. C6: how it changes, `0` at once, `1` with noise, `2` with a fade. C3: length of the change.
+    + `NEMSYS`: changes the frame around the judgement line and the line itself to one of the game's presets. C5: preset. C6 = `1` goes back to the player's own.
+    + `RENDER_PRESET`: C5 = `1` draws notes slightly thicker and bar lines with another blend setting, any other number goes back to normal.
 
 Everything else is parsed and does nothing in current versions. In charts that is `HudY`, `BGROT` and the `SpecialN` types `SIDE`, `EXBGROTF` and `ADJRVZ`. `HudY` once hid the HUD in KAC mode. In VW, `Morphing0`/`Morphing1` bent the lane MUSECA-style and `Morphing3` split all four lanes.
 
@@ -477,6 +488,4 @@ An unknown effect name counts as `ChromaticAberration`. That is why the charts' 
 
 ## Open questions
 
-+ **What `EXMC_PARAM` does with its C2.** The game stores the lowest hexadecimal digit, as it does for camera movements; whether it has the same meaning is not checked.
-+ **The settings in `SE2`, `FRAME`, `SIDEBG`, `NEMSYS` and `RENDER_PRESET` rows**, column by column. Each is used by a handful of songs at most.
-+ **Versions 6 to 9.** They have their own parser in the game, and no chart in the current data uses them.
++ **What `SE2`'s C2 turns on** in the sound call. No chart uses it.

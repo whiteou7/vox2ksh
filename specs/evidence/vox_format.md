@@ -16,6 +16,10 @@ DLL addresses are for `soundvoltex.dll` from the 2026-10-27 build (MD5 `9dfd9bc9
 | gauge | `0x180471460`, `0x1804716d0` |
 | lane colours | `0x1804f33d0`, defaults in `0x1804efa60` |
 | extra background events | `0x180455440` |
+| `SpecialN` rows to timed events | `0x1804806d0` (rows: C2 at `+0x40`, C4 to C7 at `+0x2c` to `+0x38`), event builder `0x180449db0` |
+| `FRAME` | chart numbers `0x180481190`, event `0x180451870`, HUD labels `0x18045aef0` |
+| `SIDEBG`, `NEMSYS`, `RENDER_PRESET` | `0x1804e8cd0` with `0x1804e5dc0`, `0x1804664b0` and `0x1804ef450`, `0x18047bd10` and `0x1804db7e0` |
+| game world camera | view and projection `0x1804ff060`, placement `0x180502600` |
 | post-effect layers per song | `0x1804aff70`, `0x1804ca960` |
 | scripts | parse `0x1802f03a0`, `0x1802eec60`, `0x1802eedc0`, `0x1802ef5b0`, run `0x1802f5b50` |
 
@@ -46,6 +50,8 @@ DLL addresses are for `soundvoltex.dll` from the 2026-10-27 build (MD5 `9dfd9bc9
 ## `#SPCONTROLER`
 
 * C2 other than 2 on a camera row: 12 rows, all in `0840_tutorial_grace` and `1219_tutorial_maxima`.
+* Rare `SpecialN` types, rows and songs: `EXMC_PARAM` 240 (2037), `FRAME` 64 (1938, 2085, 2152, 2330, 2406), `NEMSYS` 28 (1766), `SE` 21 (0840, 1751), `SE2` 12 (1938), `RENDER_PRESET` 12 (2085), `SIDEBG` 11 (0642, 1766).
+* `EXMC_PARAM`: C2's lowest digit is stored with the event, and the only consumer (case `0x14` of `0x180455440`) never reads it.
 * `Realize`: `CAM_Radi` is 36.12, 60.12, 110.12 in 7115 rows and 17.12, 60.12, 110.12 in 1499; `CAM_RotX` is 0.62, 0.72, 1.03 in 7297 and 0.28, 0.72, 1.57 in 1494. The built-in defaults are the coefficients `46.5x^2 + 3.5x + 60.12` and `0.641409x^2 + 0.205076x + 0.720472`.
 * `AIRL_ScaX` is 1.00 and `AIRR_ScaX` 2.00 in all but `1751_april2021_grace_5m` (`AIRL_ScaX` 3, 5 and 4 at measures 42, 46 and 58).
 * `BAR`: 56 rows in 3 songs (0939, 1050, 1058), all of which also use `BAROFF`. The builder adds the line without looking at `BAROFF`.
