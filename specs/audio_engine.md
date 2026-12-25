@@ -60,6 +60,7 @@ The effects are the same in both builds. The newer one adds Excerpt (§4.12) and
 * All math is single-precision float, coefficients included.
 * Dry/wet: `out = (1-mix)*dry + mix*wet`, `mix = clamp(param, 0, 100) / 100`. A few effects add makeup gain to the wet term.
 * The whole song is rendered while it loads, in blocks of 512 samples (`gen+0x1a0`). Coefficients and LFOs update once per block, and most effects run to the end of their last block, past the end of the note.
+* Lengths in beats follow a tempo change inside a hold, because the BPM is read again every block. When the cycle gets shorter than the position in it, Retrigger and Echo wrap the position round and Side Chain starts the cycle over. `render_chart.py` keeps Tape Stop Ex at the tempo its hold starts in; no chart changes tempo inside one.
 * LPF and HPF start 64 samples early, run 64 samples past the end, and use their first block only to settle.
 * Only Retrigger is snapped to the musical grid (§5.2).
 * The boost applies to everything rendered here, so a hold or a laser plays 1.58 dB louder than the bare song, which plays as it is in the file.
@@ -253,7 +254,7 @@ g   = float(patternTable[idx] * 0.0322)        # int32 table, double multiply
 out = (1-m)*x + m*x*g
 ```
 
-The gain changes at most once in a block. If a step boundary falls inside a block, the gain switches there from the step at the block's start to the step at its end. The counter wraps when it passes `period`, at a block boundary. BPM is read again every block.
+The gain changes at most once in a block. If a step boundary falls inside a block, the gain switches there from the step at the block's start to the step at its end. The counter wraps when it passes `period`, at a block boundary.
 
 The 16-entry int32 table at `struct+0x10` defaults (from `FUN_18022db60`) to `{32, 4}` repeated 8 times, giving gains of 1.0304 (+0.26 dB) and 0.1288 (-17.8 dB).
 
@@ -588,7 +589,7 @@ return offset
 
 The wrapper then does `snappedStart = notePos - offset` (`0x1806310ea`). Example: a 2-beat Retrigger at 210 BPM has `samplesPerBeat` 12600 and `period` 25200. A note one beat in gets offset 12600, so with `count` 16 (1575-sample slices) it opens at slice 8.
 
-`render_chart.py` computes this in `grid_lock_lead_samples`, renders from `offset` samples before the note and discards the pre-roll.
+`render_chart.py` computes this in `lead_samples`, renders from `offset` samples before the note and discards the pre-roll.
 
 ### 5.3 `#BEAT RESOLUTION`
 
@@ -617,7 +618,7 @@ Buffers 2 and 4 are copies of 1 and 3. A hold under a C4=6 laser is rendered aga
 
 In a pair, the first effect reads the boosted song and the second reads the buffer so far. One hold never reads the other button's output.
 
-The buffer that plays follows what is held and whether a laser is live. Where both buttons are down, the later press is heard until it ends, then the other hold again if it's still down. FX-R wins if both went down together. During an AUTO TAB span its buffer plays whenever a laser is live.
+The buffer that plays follows what is held and whether a laser is live. Where both buttons are down, the later press is heard until it ends, then the other hold again if it's still down. Holds on one button that touch end to start count as one press. In the game, a chart that starts both holds on the same tick plays whichever the player pressed later. `render_chart.py` plays FX-R. During an AUTO TAB span its buffer plays whenever a laser is live.
 
 ## 6. Reference implementation
 
@@ -643,7 +644,7 @@ Flags:
 ```
 device ParamEq (7.1)
   --no-peak          skip it
-  --peak-delay S     knob lag (default 0.08, the engine's value)
+  --peak-delay S     knob lag (default 0.081, the engine's 80 ms and the next frame)
   --peak-always      run it during every laser, not only C4 = 0
   --peak-post-se     put it after the SE mix
   --no-duck          skip the music duck
