@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import bisect
 import collections
 import itertools
 import os
@@ -61,6 +62,8 @@ FILTER_SWEEPS = {(11, 2): 3, (11, 3): 4, (12, 3): 4}
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
 KNOB_MAX = 127.0
+# Two laser pieces whose slopes differ by less, in knob steps per tick, count as one straight line.
+SLOPE_TOLERANCE = KNOB_MAX * 2.0 ** -23
 # LaserPoint.audio_mode values; anything else is normal.
 AUDIO_INVERTED = 1
 AUDIO_OFF = 2
@@ -134,7 +137,8 @@ class LaserSegment(NamedTuple):
 def knob_position(position, mirror, audio_mode):
     if audio_mode == AUDIO_OFF:
         return 0.0
-    return 1.0 - position if mirror != (audio_mode == AUDIO_INVERTED) else position
+    position = np.float32(position)
+    return float(1 - position if mirror != (audio_mode == AUDIO_INVERTED) else position)
 
 
 def laser_segments(points, mirror):
@@ -149,54 +153,92 @@ def laser_segments(points, mirror):
             for current, following, chain_tick in zip(points, points[1:], chains) if current.node_type != 2]
 
 
-def knob_owner(left_knob, right_knob):
-    # The larger knob drives the filter; on a tie the previous owner keeps it.
-    difference = left_knob - right_knob
-    decided = np.abs(difference) > 1e-6 * KNOB_MAX
-    if not decided.any():
-        return np.ones(left_knob.size, bool)
-    last_decided = np.maximum.accumulate(np.where(decided, np.arange(left_knob.size), np.argmax(decided)))
-    return difference[last_decided] > 0.0
-
-
 class LaserPiece(NamedTuple):
+    # In samples with whole-number knobs, except while the two lasers are being merged: ticks and exact knobs.
     start: int
     stop: int
-    start_knob: int
-    end_knob: int
+    start_knob: float
+    end_knob: float
     tab_index: int
+
+    @property
+    def slope(self):
+        return (self.end_knob - self.start_knob) / (self.stop - self.start)
+
+    def cut(self, start, stop):
+        return self._replace(start=start, stop=stop, start_knob=self.start_knob + self.slope * (start - self.start),
+                             end_knob=self.start_knob + self.slope * (stop - self.start))
+
+
+def lane_pieces(points, mirror):
+    # One laser as straight pieces in ticks. A piece that carries on the one before joins it.
+    pieces = []
+    for seg in laser_segments(points, mirror):
+        piece = LaserPiece(seg.start_tick, seg.end_tick, seg.start_knob, seg.end_knob, seg.tab_index)
+        if piece.start == piece.stop:
+            continue
+        last = pieces[-1] if pieces else None
+        if last and last.stop == piece.start and last.tab_index == piece.tab_index \
+                and abs(last.end_knob - piece.start_knob) < 1.0 and abs(last.slope - piece.slope) <= SLOPE_TOLERANCE:
+            pieces[-1] = last._replace(stop=piece.stop, end_knob=piece.end_knob)
+        else:
+            pieces.append(piece)
+    return pieces
+
+
+def split_overlaps(pieces, others):
+    # The parts of one laser's pieces where it's alone, and the parts where the other laser is live too.
+    alone, shared = [], []
+    stops = [other.stop for other in others]
+    for piece in pieces:
+        done = piece.start
+        for other in others[bisect.bisect_right(stops, piece.start):]:
+            if other.start >= piece.stop:
+                break
+            start, stop = max(piece.start, other.start), min(piece.stop, other.stop)
+            if done < start:
+                alone.append(piece.cut(done, start))
+            shared.append(piece.cut(start, stop))
+            done = stop
+        if done < piece.stop:
+            alone.append(piece.cut(done, piece.stop))
+    return alone, shared
 
 
 def merged_laser(chart, n):
-    # The engine plays one laser: at each moment the lane with the larger knob, with its own effect.
+    # The engine plays one laser: where both are live, the one with the larger knob, with its own effect.
+    # They change over at a whole tick, and the left one wins a tie.
     tl = chart.tl
-    lanes, knobs = [], np.zeros((2, n), np.float32)
+    left, right = (lane_pieces(points, mirror) for points, mirror in zip(chart.laser, (False, True)))
+    merged, left_shared = split_overlaps(left, right)
+    alone, right_shared = split_overlaps(right, left)
+    merged += alone
+    for left, right in zip(left_shared, right_shared):
+        lead, end_lead = left.start_knob - right.start_knob, left.end_knob - right.end_knob
+        if lead * end_lead < 0.0:
+            crossing = int(left.start + (left.stop - left.start) * lead / (lead - end_lead))
+            first, second = (left, right) if lead > 0.0 else (right, left)
+            merged += [first.cut(left.start, crossing), second.cut(crossing, left.stop)]
+        else:
+            merged.append(right if min(lead, end_lead) < 0.0 else left)
+    pieces = sorted(LaserPiece(max(0, sample_index(tl, start)), min(n, sample_index(tl, stop)),
+                               int(low + 0.5), int(high + 0.5), tab_index)
+                    for start, stop, low, high, tab_index in merged)
+
+    knobs = np.zeros((2, n), np.float32)
     active = np.zeros(n, bool)
     # Whether the lane whose laser started last, the right one on a tie, has its own effect.
     own_effect, newest = np.zeros(n, bool), np.full(n, -1)
     for lane, (points, mirror) in enumerate(zip(chart.laser, (False, True))):
-        spans = []
         for seg in laser_segments(points, mirror):
             start, stop = max(0, sample_index(tl, seg.start_tick)), min(n, sample_index(tl, seg.end_tick))
             if stop > start:
-                spans.append((start, stop, seg))
                 knobs[lane, start:stop] = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False)
                 active[start:stop] = True
                 newer = newest[start:stop] <= seg.chain_tick
                 newest[start:stop][newer] = seg.chain_tick
                 own_effect[start:stop][newer] = seg.tab_index != 0
-        lanes.append(spans)
-
-    left_drives = knob_owner(*knobs)
-    pieces = []
-    for spans, drives in zip(lanes, (left_drives, ~left_drives)):
-        for start, stop, seg in spans:
-            edges = np.flatnonzero(np.diff(drives[start:stop].astype(np.int8), prepend=0, append=0))
-            slope = (seg.end_knob - seg.start_knob) / (stop - start)
-            pieces += [LaserPiece(start + a, start + b, int(seg.start_knob + slope * a + 0.5),
-                                  int(seg.start_knob + slope * b + 0.5), seg.tab_index)
-                       for a, b in edges.reshape(-1, 2).tolist()]
-    return sorted(pieces), np.maximum(*knobs), active, own_effect
+    return [piece for piece in pieces if piece.start < piece.stop], np.maximum(*knobs), active, own_effect
 
 
 def tab_runs(pieces):
@@ -519,9 +561,8 @@ class Render:
             if piece.start >= span.stop or piece.stop < span.start or not known:
                 continue
             start, stop = max(span.start, piece.start), min(span.stop, piece.stop)
-            slope = (piece.end_knob - piece.start_knob) / (piece.stop - piece.start)
-            cut.append(LaserPiece(start, stop, piece.start_knob + int(slope * (start - piece.start)),
-                                  piece.start_knob + int(slope * (stop - piece.start)), piece.tab_index))
+            cut.append(LaserPiece(start, stop, piece.start_knob + int(piece.slope * (start - piece.start)),
+                                  piece.start_knob + int(piece.slope * (stop - piece.start)), piece.tab_index))
         return cut if any(piece.tab_index == PARAM_SWEEP_EFFECT for piece in cut) else None
 
     def render_spans(self, out, spans, label, sweep=False, swept_only=False):
