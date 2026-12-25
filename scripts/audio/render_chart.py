@@ -448,14 +448,14 @@ class Render:
         mix_param = MIX_PARAM.get(effect_id, 0)
         if mix_param < len(params):
             params[mix_param] = params[mix_param] * args.mix_scale
-        # shortcut: only Gate, Flanger and Wobble follow a tempo change inside the note, extend if another needs it.
+        # shortcut: Tape Stop Ex keeps the tempo the note started in, extend if a chart changes tempo inside one.
         beat = self.beat_seconds(start)
         beats = self.beat_seconds(np.maximum(first + np.arange(-(-left.size // block)) * block, start))
         resonance = dict(res_scale=args.filter_resonance_scale, res_max_db=args.filter_max_resonance)
 
         if effect_id in (1, 8):
             count, mix, length, feedback, gate, release = params[:6]
-            return FX.fx_retrigger(left, right, mix, length * beat, feedback, int(count), gate, release,
+            return FX.fx_retrigger(left, right, mix, length * beats, feedback, int(count), gate, release,
                                    block=block)
         if effect_id == 2:
             mix, steps, length = params[:3]
@@ -472,7 +472,7 @@ class Render:
             return FX.fx_tapestop(left, right, *params[:3], block=block)
         if effect_id == 5:
             mix, length, attack, hold, release = params[:5]
-            return FX.fx_sidechain(left, right, mix, length * beat, int(attack), int(hold), int(release),
+            return FX.fx_sidechain(left, right, mix, length * beats, int(attack), int(hold), int(release),
                                    block=block)
         if effect_id == 6:
             filter_type, wave_type, mix, freq_a, freq_b, rate, q = params[:7]

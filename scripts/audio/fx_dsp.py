@@ -338,30 +338,51 @@ def fx_bitcrush(L, R, mix, rate, block=64):
     return outL.astype(np.float32), outR.astype(np.float32)
 
 
+def per_block(value, count):
+    return np.broadcast_to(np.asarray(value, np.float64), count)
+
+
+def cycle_clock(lengths, block, n, restart=False):
+    # Position in a cycle whose length, one per block, may change with the tempo. A position past the end of a
+    # shorter cycle wraps round, or starts over if restart is set.
+    clock = np.empty(n, np.int64)
+    at = 0
+    cuts = [0, *(np.flatnonzero(np.diff(lengths)) + 1).tolist(), lengths.size]
+    for a, b in zip(cuts, cuts[1:]):
+        i, j = a * block, min(b * block, n)
+        length = int(lengths[a])
+        if restart:
+            at = min(at, length - 1)
+        clock[i:j] = (at + np.arange(j - i)) % length
+        at = int(clock[j - 1]) + 1
+    return clock
+
+
 def fx_retrigger(L, R, mix, length_sec, feedback, count, gate, release, block=64):
+    # length_sec may hold one value per block.
     m = mixof(mix)
-    ln = clampf(float(length_sec), 0.1, 8.0)
+    n = L.size
+    ln = np.clip(per_block(length_sec, -(-n // block)), 0.1, 8.0)
     fb = clampf(float(feedback), 0.1, 1.0)
     cnt = int(clampf(int(count), 1, 32))
     gt = clampf(float(gate), 0.1, 1.0)
     rel = clampf(float(release), 0.0, 1.0)
 
-    seg = max(int(ln * SR) // cnt, 1)
-    gate_len = int(seg * gt)
-    fade_len = int(gate_len * rel)
+    segs = np.maximum((ln * SR).astype(np.int64) // cnt, 1)
+    t = cycle_clock(segs * cnt, block, n)
+    seg = np.repeat(segs, block)[:n]
+    gate_len = (seg * gt).astype(np.int64)
+    fade_len = (gate_len * rel).astype(np.int64)
     gtab = np.array([fb ** k for k in range(32)], dtype=np.float32)
 
-    n = L.size
-    t = np.arange(n) % (seg * cnt)
     rep = t // seg
     rem = t % seg
     src = np.maximum(np.arange(n) - rep * seg, 0)
 
     env = gtab[rep]
-    if fade_len > 0:
-        tail = rem > (gate_len - fade_len)
-        f = 1.0 - ((rem - gate_len) + fade_len) / float(fade_len)
-        env = np.where(tail, env * np.clip(f, 0.0, 1.0), env)
+    tail = (fade_len > 0) & (rem > gate_len - fade_len)
+    f = 1.0 - ((rem - gate_len) + fade_len) / np.maximum(fade_len, 1)
+    env = np.where(tail, env * np.clip(f, 0.0, 1.0), env)
     env = np.where(rem > gate_len, 0.0, env)
 
     outL = (1.0 - m) * L + m * L[src] * env
@@ -370,10 +391,6 @@ def fx_retrigger(L, R, mix, length_sec, feedback, count, gate, release, block=64
 
 
 DEFAULT_GATE_PATTERN = [32, 4] * 8          # the constant at 0x180933e50
-
-
-def per_block(value, count):
-    return np.broadcast_to(np.asarray(value, np.float64), count)
 
 
 def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64):
@@ -480,23 +497,25 @@ def fx_tapestop_ex(L, R, mix, speed, dur_sec, preroll_sec, window_sec, block=64,
 
 
 def fx_sidechain(L, R, mix, period_sec, attack, hold, release, block=64):
+    # period_sec may hold one value per block.
     m = mixof(mix)
-    period = max(float(period_sec), 0.1)
+    n = L.size
     a_pct = int(clampf(int(attack), 0, 100))
     h_pct = int(clampf(int(hold), 0, 100))
     r_pct = int(clampf(int(release), 0, 100))
 
-    N = int(period * SR)
-    A = max(int(a_pct * 0.002 * N), 1)
-    H = int(h_pct * 0.003 * N)
-    Rl = max(int(r_pct * 0.005 * N), 1)
+    periods = (np.maximum(per_block(period_sec, -(-n // block)), 0.1) * SR).astype(np.int64)
+    t = cycle_clock(periods, block, n, restart=True)
+    N = np.repeat(periods, block)[:n]
+    A = np.maximum((a_pct * 0.002 * N).astype(np.int64), 1)
+    H = (h_pct * 0.003 * N).astype(np.int64)
+    Rl = np.maximum((r_pct * 0.005 * N).astype(np.int64), 1)
 
-    t = np.arange(L.size) % N
-    g = np.ones(L.size, dtype=np.float32)
-    g = np.where(t < A, 1.0 - t / float(A), g)
+    g = np.ones(n, dtype=np.float32)
+    g = np.where(t < A, 1.0 - t / A, g)
     g = np.where((t >= A) & (t < A + H), 0.0, g)
     seg3 = (t >= A + H) & (t < A + H + Rl)
-    g = np.where(seg3, ((t - H) - A) / float(Rl), g)
+    g = np.where(seg3, ((t - H) - A) / Rl, g)
 
     outL = (1.0 - m) * L + m * L * g
     outR = (1.0 - m) * R + m * R * g
