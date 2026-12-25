@@ -497,6 +497,8 @@ class Render:
         # An early start keeps only the blocks that begin inside the note.
         first = max(0, start - self.lead_samples(effect, start))
         kept = first - (first - start) // block * block
+        if swept and effect_id == 7:
+            kept += block
         return first, min(kept, self.n), min(first - (first - stop) // block * block, self.n)
 
     def _sweep_pieces(self, span):
