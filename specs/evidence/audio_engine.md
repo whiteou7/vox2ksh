@@ -145,6 +145,18 @@ The EQ runs live, so its delay depends on the machine that made the recording. B
 | `1471_helloplanet_sasakure` 3e, 5m | 100 ms or more |
 | `1672_valkyrieassault_syunn` 3e, 5m | 100 ms or more |
 
+In the gameplay videos of the current game (8 charts), over the frames where the EQ knob moves:
+
+| delay, EQ updated every 128 samples | 77 ms | 80 ms | 83 ms |
+|---|---|---|---|
+| error | 0.946 | 0.857 | 0.865 |
+
+| EQ updated every | 512 samples | 367 | 128 |
+|---|---|---|---|
+| error at 80 ms | 0.929 | 0.893 | 0.857 |
+
+The curve's best point is about 81 ms.
+
 ## 7.5 Port of the 2026-10-27 DLL, before and after
 
 Error in dB, lower is better. "Before" is commit 037b856, "after" the port, both at `--se-trim 1.2`.
@@ -187,6 +199,90 @@ Reference captures, every sixth chart (120), effects scored where they sound alo
 * Flanger on 1852 5m, 1944 3e and 5m, 1902 3e, 2119 5m and 2230 5m: the older engine's rule for a laser that only touches a hold (4.8). 1951 5m is unexplained.
 * Wobble on `1471_helloplanet_sasakure` 3e and SideChain on `1672_valkyrieassault_syunn` 5m: the recording's EQ delay (7.4). At that delay the port is ahead, 1.444 to 1.324 and 1.799 to 1.725.
 * Six rows of 20 to 46 frames, 0.10 to 0.27 dB: SideChain on 1071 5m and 1795 5m, TapeStop on 2172 5m and 1859 5m, BitCrusher on 1757 5m, HighPassFilter on 2145 5m. Not looked into.
+
+## 7.6 Fixes after the port
+
+Error in dB at each version's defaults. Gameplay videos of the current game, 16 charts, all frames: 1.258 at 49b2e92, 1.124 at bbf9d73.
+
+By what sounds in the frame at bbf9d73, next to the bare song's error in the same videos, which is the lowest a perfect render could get:
+
+| frames | count | error | bare song |
+|---|---|---|---|
+| slam or chip | 20351 | 1.234 | 0.618 |
+| laser EQ | 2868 | 0.709 | 0.580 |
+| Flanger | 1027 | 0.757 | 0.588 |
+| Gate | 665 | 0.699 | 0.601 |
+| Echo | 703 | 0.596 | 0.597 |
+| Wobble | 687 | 0.474 | 0.567 |
+| laser filter | 543 | 0.548 | 0.552 |
+| Bit Crusher | 337 | 0.625 | 0.599 |
+| Tape Stop | 115 | 0.664 | 0.633 |
+| Side Chain | 115 | 0.531 | 0.515 |
+
+What is left:
+
+* Slams and chips: the game's frame timing (7.7). With every sound moved to its own measured time, those frames go from 1.350 to 0.656, against 0.617 for the bare song.
+* Flanger: both buttons pressed on the same tick. Of 13 such holds the videos play FX-R 8 times and FX-L 5 times.
+* Gate: the player pressing or letting go 20 to 50 ms early.
+
+Pitch Shift, Pitch & Speed and Tape Stop Ex aren't in these videos.
+
+Reference captures, the same 120 charts as 7.5, `--se-trim 1.2`:
+
+| frames | charts | 49b2e92 | bbf9d73 | charts better / worse by over 0.05 |
+|---|---|---|---|---|
+| all | 120 | 2.370 | 2.331 | 55 / 9 |
+| laser | 120 | 2.519 | 2.465 | 69 / 12 |
+| none | 120 | 2.274 | 2.248 | 40 / 9 |
+| Gate | 117 | 2.308 | 2.271 | 45 / 11 |
+| Flanger | 117 | 2.600 | 2.552 | 51 / 15 |
+| Wobble | 110 | 2.177 | 2.148 | 34 / 15 |
+| BitCrusher | 104 | 2.169 | 2.151 | 30 / 15 |
+| Retrigger | 90 | 2.097 | 2.069 | 28 / 11 |
+| TapeStop | 61 | 2.263 | 2.230 | 21 / 5 |
+| SideChain | 56 | 2.272 | 2.223 | 20 / 10 |
+| Echo | 54 | 2.003 | 1.984 | 16 / 6 |
+| HighPassFilter | 24 | 2.504 | 2.468 | 9 / 7 |
+| PitchSpeed | 7 | 2.630 | 2.622 | 2 / 1 |
+| TapeStopEx | 7 | 2.538 | 2.534 | 2 / 2 |
+| LowPassFilter | 3 | 1.725 | 1.701 | 1 / 0 |
+
+30 of the charts have a row that drops by over 0.1. Tracing 11 of them commit by commit, the largest first, finds two causes:
+
+* The hit-sound delay (7.7), which is set for the current game and differs in each recording: 1743 5m, 2212 5m, 1857 3e, 2167 5m, 1987 5m, 1680 5m, 2223 5m, and most of 1802 5m.
+* The laser EQ clipping before the duck (7.8), which the older recordings don't show: the High Pass holds of 2229 5m and 2261 5m.
+
+2131 5m has both.
+
+Two parts of the port behave differently in the older engine, so captures of it score lower there:
+
+* Laser merge (4.2): where a laser with a filter rests at knob 0 it is silent in the older engine. 2051 5m at 32.63 s goes from 5.15 to 9.87 and 2190 5m at 98.47 s from 4.81 to 7.04. Over 22 changed stretches the mean still falls from 4.342 to 3.895, better in 14.
+* Laser EQ clip: 9 captures go from 2.555 to 2.583, better in 2.
+
+A tempo change inside a Side Chain hold, on the three captures that have one: 2.98 to 2.83, 6.22 to 2.58, 6.01 to 6.13, 6.31 to 5.85 and 4.95 to 4.63 over five stretches.
+
+## 7.7 Delay of slam and chip sounds
+
+Time between the note and its sound, by fitting the known sample to what is left after subtracting the song:
+
+| source | sound | mean | spread (sd) |
+|---|---|---|---|
+| gameplay videos of the current game | slam | 7.0 ms | 3.5 ms |
+| gameplay videos of the current game | chip | 11.5 ms | 3.5 ms |
+
+Adding the two delays takes the 16 videos from 1.258 to 1.142.
+
+Each reference capture has its own delay. Median slam delay in 21 captures with at least 5 clear slams: -13 to +12 ms, between 2 and 9 ms in 15 of them. `1471_helloplanet_sasakure` 5m is at -13, `2212_everythingbk_nora2r` 3e and `2223_chaplet_djtotto` 5m at 0, `2229_kamui_tjhangneil` 5m at 6.5.
+
+## 7.8 Where the laser EQ clips
+
+Clip level on the EQ's output, before the duck, over the laser EQ frames of 8 videos:
+
+| clip at full scale times | 0.85 | 1.0 | 1.1 | 1.2 | 1.35 |
+|---|---|---|---|---|---|
+| error | 0.761 | 0.742 | 0.766 | 0.812 | 0.899 |
+
+Clipping after the duck instead gives 0.805.
 
 ## 8.1 Chain, dry and add
 
