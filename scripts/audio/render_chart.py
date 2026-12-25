@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import collections
+import itertools
 import os
 import struct
 import subprocess
@@ -119,6 +120,7 @@ class LaserSegment(NamedTuple):
     end_knob: float
     tab_index: int
     curve: int
+    chain_tick: int
 
 
 def knob_position(position, mirror, audio_mode):
@@ -131,10 +133,12 @@ def laser_segments(points, mirror):
     # A segment takes its audio mode from the point it starts at.
     def knob(position, mode):
         return knob_position(position, mirror, mode) * KNOB_MAX
+    chains = itertools.accumulate(points, lambda tick, point: point.tick if point.node_type == 1 else tick, initial=0)
+    next(chains)
     return [LaserSegment(current.tick, following.tick, knob(current.pos, current.audio_mode),
                 knob(following.pos, current.audio_mode),
-                current.effect, current.curve_type)
-            for current, following in zip(points, points[1:]) if current.node_type != 2]
+                current.effect, current.curve_type, chain_tick)
+            for current, following, chain_tick in zip(points, points[1:], chains) if current.node_type != 2]
 
 
 def knob_owner(left_knob, right_knob):
@@ -160,6 +164,8 @@ def merged_laser(chart, n):
     tl = chart.tl
     lanes, knobs = [], np.zeros((2, n), np.float32)
     active = np.zeros(n, bool)
+    # Whether the lane whose laser started last, the right one on a tie, has its own effect.
+    own_effect, newest = np.zeros(n, bool), np.full(n, -1)
     for lane, (points, mirror) in enumerate(zip(chart.laser, (False, True))):
         spans = []
         for seg in laser_segments(points, mirror):
@@ -168,6 +174,9 @@ def merged_laser(chart, n):
                 spans.append((start, stop, seg))
                 knobs[lane, start:stop] = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False)
                 active[start:stop] = True
+                newer = newest[start:stop] <= seg.chain_tick
+                newest[start:stop][newer] = seg.chain_tick
+                own_effect[start:stop][newer] = seg.tab_index != 0
         lanes.append(spans)
 
     left_drives = knob_owner(*knobs)
@@ -179,7 +188,7 @@ def merged_laser(chart, n):
             pieces += [LaserPiece(start + a, start + b, int(seg.start_knob + slope * a + 0.5),
                                   int(seg.start_knob + slope * b + 0.5), seg.tab_index)
                        for a, b in edges.reshape(-1, 2).tolist()]
-    return sorted(pieces), np.maximum(*knobs), active
+    return sorted(pieces), np.maximum(*knobs), active, own_effect
 
 
 def tab_runs(pieces):
@@ -680,13 +689,12 @@ class Render:
         delay = int(round(args.peak_delay * SR))
         live = self.laser_active.copy()
         silent = np.zeros(self.n, bool)
-        for run in [] if args.peak_always else tab_runs(self.laser_pieces):
-            start, stop = run[0].start, run[-1].stop
-            if run[0].tab_index != 0:
-                silent[start:stop] = True
-                ahead = np.flatnonzero(live[max(0, start - delay):start])
-                emptied = max(0, start - delay) + int(ahead[-1]) + delay if ahead.size else stop
-                live[start:max(stop, emptied)] = False
+        edges = np.flatnonzero(np.diff(self.own_effect, prepend=False, append=False)).reshape(-1, 2)
+        for start, stop in [] if args.peak_always else edges.tolist():
+            silent[start:stop] = True
+            ahead = np.flatnonzero(live[max(0, start - delay):start])
+            emptied = max(0, start - delay) + int(ahead[-1]) + delay if ahead.size else stop
+            live[start:max(stop, emptied)] = False
         knob = np.concatenate([np.zeros(delay, np.float32), self.laser_knob * live])[:self.n]
         knob[silent] = 0.0
         return knob
@@ -779,7 +787,7 @@ class Render:
     def apply_chain(self, folder):
         args = self.args
         self.param_assigns = parse_param_assign(self.sec)
-        self.laser_pieces, self.laser_knob, self.laser_active = merged_laser(self.chart, self.n)
+        self.laser_pieces, self.laser_knob, self.laser_active, self.own_effect = merged_laser(self.chart, self.n)
         if args.no_laser:
             self.laser_pieces, self.laser_active = [], np.zeros(self.n, bool)
         self.applied["PeakFilter (laser)"] = sum(run[0].tab_index == 0 for run in tab_runs(self.laser_pieces))
