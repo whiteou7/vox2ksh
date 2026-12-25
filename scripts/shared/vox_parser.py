@@ -205,7 +205,8 @@ def parse_laser_track(sections, tl, tag, version):
             continue
         pos = float(fields[1])
         if version < 12 or pos > 1.0:
-            pos = pos / 127.0
+            # Both middle steps are the exact centre.
+            pos = 0.5 if pos in (63, 64) else pos / 127.0
 
         def column(index):
             return int(fields[index]) if len(fields) > index else None
