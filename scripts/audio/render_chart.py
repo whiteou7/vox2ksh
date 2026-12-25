@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import bisect
 import collections
-import math
+import itertools
 import os
 import struct
 import subprocess
@@ -23,7 +24,7 @@ FX_NAMES = {
     1: "Retrigger", 2: "Gate", 3: "Flanger", 4: "TapeStop", 5: "SideChain",
     6: "Wobble", 7: "BitCrusher", 8: "Echo(RetriggerEx)", 9: "PitchShift",
     10: "TapeStopEx", 11: "LowPassFilter", 12: "HighPassFilter",
-    13: "PitchSpeed",
+    13: "PitchSpeed", 14: "Excerpt",
 }
 TAB_NAMES = {1: "LowPassFilter", 2: "HighPassFilter", 3: "BitCrusher"}
 
@@ -34,25 +35,46 @@ CHIP_SAMPLE_NAMES = {
     13: 'male "yeah"', 14: "fireworks",
 }
 
-PEAK_DELAY = 0.08
-PARAM_ASSIGN_BLOCK = 512
+# The game holds each knob value for 80 ms and applies it on the next frame.
+PEAK_DELAY = 0.081
+# The laser EQ and the duck run live, outside the engine's blocks. They're updated every this many samples.
+LIVE_BLOCK = 128
+# Hit sounds play this many samples after their note. In videos of the game it's 7 ms for slams and 11 ms for chips on
+# average (specs/evidence/audio_engine.md, 7.7).
+SLAM_DELAY = 0
+CHIP_DELAY = 0
+# Every effect reads the song 1.2 times louder, clipped to 16 bits.
+SOURCE_BOOST = 1.2
+# An FX hold with this effect plays the song's _fx.s3v track instead of an effect.
+CUSTOM_TRACK_FX = 254
+# Laser filters start this many samples early and run as many past the end.
+FILTER_MARGIN = 64
 # Effect ids whose phase restarts on the beat grid rather than at the note.
 GRID_LOCKED = {1}
 # Laser point effect column value that selects #TAB PARAM ASSIGN INFO's sweep.
 PARAM_SWEEP_EFFECT = 6
+# (effect id, parameter) pairs a laser sweeps in whole steps.
+WHOLE_SWEEPS = {(1, 1), (8, 1), (2, 2), (7, 2)}
+# Pairs whose bounds are seconds, not beats. Wobble's rate (6, 6) becomes a period in seconds.
+SECONDS_SWEEPS = {(1, 3), (8, 3), (2, 3), (5, 2), (10, 3), (10, 4), (10, 5)}
+# Pairs that move evenly in pitch: Wobble's two frequencies and the filters' cutoff.
+EXPONENTIAL_SWEEPS = {(6, 4), (6, 5), (11, 2), (12, 2)}
+# The button filters number their swept parameters mix, cutoff, Q. This is where each one sits in the chart's row.
+FILTER_SWEEPS = {(11, 2): 3, (11, 3): 4, (12, 3): 4}
 # Index of the mix in an FX-button effect's parameters (row minus its id column); 0 unless listed.
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
 KNOB_MAX = 127.0
-# Samples of preceding audio the engine's flanger reads.
-FLANGER_HISTORY = 1328
+# Two laser pieces whose slopes differ by less, in knob steps per tick, count as one straight line.
+SLOPE_TOLERANCE = KNOB_MAX * 2.0 ** -23
 # LaserPoint.audio_mode values; anything else is normal.
 AUDIO_INVERTED = 1
 AUDIO_OFF = 2
 
 
 def sample_index(tl, tick):
-    return int(round(tl.seconds_at(tick) * SR))
+    # The game converts milliseconds in 32-bit floats and cuts off the fraction.
+    return int(np.float32(tl.seconds_at(tick) * 1000.0) * np.float32(44.1))
 
 
 def parse_fx_pairs(sec):
@@ -112,78 +134,153 @@ class LaserSegment(NamedTuple):
     end_knob: float
     tab_index: int
     curve: int
+    chain_tick: int
 
 
 def knob_position(position, mirror, audio_mode):
     if audio_mode == AUDIO_OFF:
         return 0.0
-    return 1.0 - position if mirror != (audio_mode == AUDIO_INVERTED) else position
+    position = np.float32(position)
+    return float(1 - position if mirror != (audio_mode == AUDIO_INVERTED) else position)
 
 
 def laser_segments(points, mirror):
     # A segment takes its audio mode from the point it starts at.
     def knob(position, mode):
         return knob_position(position, mirror, mode) * KNOB_MAX
+    chains = itertools.accumulate(points, lambda tick, point: point.tick if point.node_type == 1 else tick, initial=0)
+    next(chains)
     return [LaserSegment(current.tick, following.tick, knob(current.pos, current.audio_mode),
                 knob(following.pos, current.audio_mode),
-                current.effect, current.curve_type)
-            for current, following in zip(points, points[1:]) if current.node_type != 2]
+                current.effect, current.curve_type, chain_tick)
+            for current, following, chain_tick in zip(points, points[1:], chains) if current.node_type != 2]
 
 
-def knob_owner(left_knob, right_knob):
-    # The larger knob drives the filter; on a tie the previous owner keeps it.
-    difference = left_knob - right_knob
-    decided = np.abs(difference) > 1e-6 * KNOB_MAX
-    if not decided.any():
-        return np.ones(left_knob.size, bool)
-    last_decided = np.maximum.accumulate(np.where(decided, np.arange(left_knob.size), np.argmax(decided)))
-    return difference[last_decided] > 0.0
+class LaserPiece(NamedTuple):
+    # In samples with whole-number knobs, except while the two lasers are being merged: ticks and exact knobs.
+    start: int
+    stop: int
+    start_knob: float
+    end_knob: float
+    tab_index: int
+
+    @property
+    def slope(self):
+        return (self.end_knob - self.start_knob) / (self.stop - self.start)
+
+    def cut(self, start, stop):
+        return self._replace(start=start, stop=stop, start_knob=self.start_knob + self.slope * (start - self.start),
+                             end_knob=self.start_knob + self.slope * (stop - self.start))
 
 
-def param_sweep_curve(chart, n):
+def lane_pieces(points, mirror):
+    # One laser as straight pieces in ticks. A piece that carries on the one before joins it.
+    pieces = []
+    for seg in laser_segments(points, mirror):
+        piece = LaserPiece(seg.start_tick, seg.end_tick, seg.start_knob, seg.end_knob, seg.tab_index)
+        if piece.start == piece.stop:
+            continue
+        last = pieces[-1] if pieces else None
+        if last and last.stop == piece.start and last.tab_index == piece.tab_index \
+                and abs(last.end_knob - piece.start_knob) < 1.0 and abs(last.slope - piece.slope) <= SLOPE_TOLERANCE:
+            pieces[-1] = last._replace(stop=piece.stop, end_knob=piece.end_knob)
+        else:
+            pieces.append(piece)
+    return pieces
+
+
+def split_overlaps(pieces, others):
+    # The parts of one laser's pieces where it's alone, and the parts where the other laser is live too.
+    alone, shared = [], []
+    stops = [other.stop for other in others]
+    for piece in pieces:
+        done = piece.start
+        for other in others[bisect.bisect_right(stops, piece.start):]:
+            if other.start >= piece.stop:
+                break
+            start, stop = max(piece.start, other.start), min(piece.stop, other.stop)
+            if done < start:
+                alone.append(piece.cut(done, start))
+            shared.append(piece.cut(start, stop))
+            done = stop
+        if done < piece.stop:
+            alone.append(piece.cut(done, piece.stop))
+    return alone, shared
+
+
+def merged_laser(chart, n):
+    # The engine plays one laser: where both are live, the one with the larger knob, with its own effect.
+    # They change over at a whole tick, and the left one wins a tie.
     tl = chart.tl
-    values = np.zeros(n, np.float32)
+    left, right = (lane_pieces(points, mirror) for points, mirror in zip(chart.laser, (False, True)))
+    merged, left_shared = split_overlaps(left, right)
+    alone, right_shared = split_overlaps(right, left)
+    merged += alone
+    for left, right in zip(left_shared, right_shared):
+        lead, end_lead = left.start_knob - right.start_knob, left.end_knob - right.end_knob
+        if lead * end_lead < 0.0:
+            crossing = int(left.start + (left.stop - left.start) * lead / (lead - end_lead))
+            first, second = (left, right) if lead > 0.0 else (right, left)
+            merged += [first.cut(left.start, crossing), second.cut(crossing, left.stop)]
+        else:
+            merged.append(right if min(lead, end_lead) < 0.0 else left)
+    pieces = sorted(LaserPiece(max(0, sample_index(tl, start)), min(n, sample_index(tl, stop)),
+                               int(low + 0.5), int(high + 0.5), tab_index)
+                    for start, stop, low, high, tab_index in merged)
+
+    knobs = np.zeros((2, n), np.float32)
     active = np.zeros(n, bool)
-    for points, mirror in zip(chart.laser, (False, True)):
-        for current, following in zip(points, points[1:]):
-            if current.node_type == 2 or current.effect != PARAM_SWEEP_EFFECT:
-                continue
-            start, stop = max(0, sample_index(tl, current.tick)), min(n, sample_index(tl, following.tick))
-            if stop <= start:
-                continue
-            start_pos = knob_position(current.pos, mirror, current.audio_mode)
-            end_pos = knob_position(following.pos, mirror, current.audio_mode)
-            ramp = np.linspace(start_pos, end_pos, stop - start, endpoint=False, dtype=np.float32)
-            existing = values[start:stop]
-            replace = (~active[start:stop]) | (ramp > existing)
-            existing[replace] = ramp[replace]
-            active[start:stop][replace] = True
-    return values, active
+    # Whether the lane whose laser started last, the right one on a tie, has its own effect.
+    own_effect, newest = np.zeros(n, bool), np.full(n, -1)
+    for lane, (points, mirror) in enumerate(zip(chart.laser, (False, True))):
+        for seg in laser_segments(points, mirror):
+            start, stop = max(0, sample_index(tl, seg.start_tick)), min(n, sample_index(tl, seg.end_tick))
+            if stop > start:
+                knobs[lane, start:stop] = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False)
+                active[start:stop] = True
+                newer = newest[start:stop] <= seg.chain_tick
+                newest[start:stop][newer] = seg.chain_tick
+                own_effect[start:stop][newer] = seg.tab_index != 0
+    return [piece for piece in pieces if piece.start < piece.stop], np.maximum(*knobs), active, own_effect
 
 
-def _apply_easing(phase, curve, sin=math.sin):
-    if curve == 4:
-        return sin(phase * math.pi / 2.0)
-    if curve == 5:
-        return sin((phase - 1.0) * math.pi / 2.0) + 1.0
-    return phase
+def tab_runs(pieces):
+    runs = []
+    for piece in pieces:
+        if runs and runs[-1][-1].stop == piece.start and runs[-1][-1].tab_index == piece.tab_index:
+            runs[-1].append(piece)
+        else:
+            runs.append([piece])
+    return runs
 
 
-def _grid_origin_sample(tl, tick):
-    changes = [change_tick for change_tick, _bpm in tl.bpm_pts]
-    changes += [tl.measure_start_tick(measure) for measure, _num, _den in tl.beats]
-    return max((sample_index(tl, change_tick) for change_tick in changes if change_tick <= tick), default=0)
+def piece_at(pieces, positions, closed=True):
+    # The first piece that ends at or after each position, or the last piece.
+    at = np.searchsorted([piece.stop for piece in pieces], positions, side="left" if closed else "right")
+    return np.minimum(at, len(pieces) - 1)
 
 
-def grid_lock_lead_samples(tl, tick, length_beats):
-    position = sample_index(tl, tick)
-    seconds_per_beat = int(2646000.0 / tl.bpm_at(tick))
-    samples_per_measure = seconds_per_beat * tl.timesig_at_measure(tl.measure_and_offset(tick)[0])[0]
-    period = int(seconds_per_beat * float(length_beats))
-    if samples_per_measure <= 0 or period <= 0:
-        return 0
-    offset = ((position - _grid_origin_sample(tl, tick)) % samples_per_measure) % period
-    return 0 if offset > period - 512 else offset
+def sweep_levels(pieces, positions, closed=True):
+    """Which pieces of a sweep apply at these samples, and the knob there from 0 to 1.
+
+    Block effects use the first piece that ends at or after the sample, so a piece that ends where the span
+    starts still decides its first block, and a gap takes the next piece's first value. Pitch & Speed
+    (closed=False) wants the piece the sample is in.
+    """
+    starts, stops, low, high, tabs = np.array(pieces, np.float64).T
+    at = piece_at(pieces, positions, closed)
+    elapsed = np.maximum(positions - starts[at], 0.0)
+    level = (low[at] + (high[at] - low[at]) * elapsed / np.maximum(stops[at] - starts[at], 1.0)) / KNOB_MAX
+    live = tabs[at] == PARAM_SWEEP_EFFECT
+    if not closed:
+        live &= (positions >= starts[at]) & (positions < stops[at])
+    return live, level
+
+
+class Span(NamedTuple):
+    start: int
+    stop: int
+    pair_index: int
 
 
 def s3v_header_gain(header):
@@ -233,10 +330,6 @@ def load_sample_bank(path):
         name = names[i] if i < len(names) else "idx%02d" % i
         out.append(Sample(name, left, right, s3v_header_gain(blob[:32])))
     return out
-
-
-def _copies(left, right, start, stop):
-    return left[start:stop].copy(), right[start:stop].copy()
 
 
 def mix_sample_into(left, right, position, sample, gain, cut_at=None):
@@ -295,100 +388,135 @@ def write_audio(path, left, right, sr, quality=6):
 
 
 class Render:
-    def __init__(self, args, chart, left, right):
+    def __init__(self, args, chart, left, right, custom_track=None):
         self.args = args
         self.chart = chart
         self.sec = chart.sec
         self.tl = chart.tl
         self.left, self.right = left, right
         self.n = left.size
-        self.dry_left, self.dry_right = left.copy(), right.copy()
+        self.boosted = np.trunc(np.clip(np.stack((left, right)) * SOURCE_BOOST, -32768.0, 32767.0))
+        self.custom_track = custom_track
         self.fxdefs = parse_fx_pairs(self.sec)
         self.tabdefs = parse_effects(self.sec, "#TAB EFFECT INFO")
         self.applied = collections.Counter()
         self.skipped = collections.Counter()
         self.snapped = collections.Counter()
         self.flanger_counter = 0
-        self.wobble_state = {} if args.wobble_persist else None
+        tl = self.tl
+        self.tempo_samples = np.array([sample_index(tl, tick) for tick, _bpm in tl.bpm_pts])
+        self.tempo_beats = np.array([60.0 / bpm for _tick, bpm in tl.bpm_pts])
+        self.meter_samples = np.array([sample_index(tl, tl.measure_start_tick(m)) for m, _num, _den in tl.beats])
 
-    def quantize_stage(self, values):
+    def quantize(self, rendered):
         if self.args.no_stage_clip:
-            return values
-        return np.trunc(np.clip(values, -32768.0, 32767.0)).astype(np.float32)
+            return rendered
+        return np.trunc(np.clip(rendered, -32768.0, 32767.0))
 
-    def quantize_stereo(self, rendered, skip=0):
-        return self.quantize_stage(rendered[0][skip:]), self.quantize_stage(rendered[1][skip:])
+    # -- tempo ------------------------------------------------------------
 
-    def _apply_flanger(self, left, right, params, lookahead):
-        source_left, source_right, at = lookahead
-        history, block = min(at, FLANGER_HISTORY), self.args.block
-        rendered = FX.fx_flanger(np.concatenate((source_left[at - history:at], left)),
-                                 np.concatenate((source_right[at - history:at], right)),
-                                 *params, block=block, counter=self.flanger_counter, history=history)
-        # One flanger serves the whole chart and its LFO never restarts; it advances by whole blocks.
-        if params[2] > 0.0:
-            advanced = self.flanger_counter + -(-left.size // block) * block
-            self.flanger_counter = advanced % int(FX.flanger_wrap(params[2]))
-        return rendered[0][history:], rendered[1][history:]
+    def beat_seconds(self, samples):
+        return self.tempo_beats[np.maximum(np.searchsorted(self.tempo_samples, samples, "right") - 1, 0)]
 
-    def apply_button_effect(self, left, right, effect, tick, lookahead=None):
-        args, tl, block = self.args, self.tl, self.args.block
+    def meter_numerator(self, sample):
+        return self.tl.beats[max(int(np.searchsorted(self.meter_samples, sample, "right")) - 1, 0)][1]
+
+    def lead_samples(self, effect, start):
+        # How far before the note an effect's own clock starts.
+        effect_id = int(effect[0])
+        beat = int(self.beat_seconds(start) * SR)
+        if effect_id == 8 and len(effect) > 7:
+            return int(beat * effect[7])
+        if self.args.no_grid_snap or effect_id not in GRID_LOCKED or len(effect) <= 3:
+            return 0
+        period = beat * float(effect[3])
+        measure = beat * self.meter_numerator(start)
+        if measure <= 0 or int(period) <= 0:
+            return 0
+        origin = max(marks[marks <= start].max(initial=0) for marks in (self.tempo_samples, self.meter_samples))
+        offset = (start - origin) % measure % int(period)
+        return 0 if offset > period - 512 else int(offset)
+
+    # -- effects ----------------------------------------------------------
+
+    def apply_button_effect(self, left, right, effect, start, first, lookahead, out):
+        # Runs one effect from sample `first`; the note itself starts at `start`. A parameter given as an
+        # array holds one value per block.
+        args, block = self.args, self.args.block
         effect_id = int(effect[0])
         params = list(effect[1:])
         mix_param = MIX_PARAM.get(effect_id, 0)
         if mix_param < len(params):
-            params[mix_param] *= args.mix_scale
-        beat = 60.0 / tl.bpm_at(tick)
+            params[mix_param] = params[mix_param] * args.mix_scale
+        # shortcut: Tape Stop Ex keeps the tempo the note started in, extend if a chart changes tempo inside one.
+        beat = self.beat_seconds(start)
+        beats = self.beat_seconds(np.maximum(first + np.arange(-(-left.size // block)) * block, start))
         resonance = dict(res_scale=args.filter_resonance_scale, res_max_db=args.filter_max_resonance)
 
         if effect_id in (1, 8):
-            count, mix, beats, feedback, gate, release = params[:6]
-            return FX.fx_retrigger(left, right, mix, beats * beat, feedback, int(count), gate, release,
+            count, mix, length, feedback, gate, release = params[:6]
+            return FX.fx_retrigger(left, right, mix, length * beats, feedback, int(count), gate, release,
                                    block=block)
         if effect_id == 2:
-            mix, steps, beats = params[:3]
-            return FX.fx_gate(left, right, mix, int(steps), beats * beat, block=block,
-                              hard_binary=args.gate_hard_binary)
+            mix, steps, length = params[:3]
+            return FX.fx_gate(left, right, mix, int(steps), length * beats, block=block)
         if effect_id == 3:
             mix, delay_ms, measures, depth, stages = params[:5]
-            measure = beat * tl.beats_per_measure_at(tick)
-            return self._apply_flanger(left, right, (mix, delay_ms, measures / measure, int(depth), stages),
-                                       lookahead)
+            end = []
+            rendered = FX.fx_flanger(left, right, mix, delay_ms, measures / (self.meter_numerator(start) * beats),
+                                     depth, stages, block=block, counter=self.flanger_counter,
+                                     lookahead=lookahead, end=end)
+            self.flanger_counter = end[0]
+            return rendered
         if effect_id == 4:
             return FX.fx_tapestop(left, right, *params[:3], block=block)
         if effect_id == 5:
-            mix, beats, attack, hold, release = params[:5]
-            return FX.fx_sidechain(left, right, mix, beats * beat, int(attack), int(hold), int(release),
+            mix, length, attack, hold, release = params[:5]
+            return FX.fx_sidechain(left, right, mix, length * beats, int(attack), int(hold), int(release),
                                    block=block)
         if effect_id == 6:
             filter_type, wave_type, mix, freq_a, freq_b, rate, q = params[:7]
             rate = float(rate)
-            period = rate * beat if args.wobble_legacy_period else beat / max(rate, 1e-6)
+            period = rate * beats if args.wobble_legacy_period else beats / max(rate, 1e-6)
             return FX.fx_wobble(left, right, mix, int(filter_type), int(wave_type), freq_a, freq_b, period, q,
-                                block=block, state=self.wobble_state)
+                                block=block)
         if effect_id == 7:
-            mix, rate = params[:2]
-            return FX.fx_bitcrush(left, right, mix, int(rate), block=block,
-                                  continuous=args.bitcrush_continuous)
+            return FX.fx_bitcrush(left, right, params[0], int(params[1]), block=block)
         if effect_id == 9 and not args.no_pitchshift:
-            mix, amount = params[:2]
-            return FX.fx_pitchshift(left, right, mix, amount, block=block,
-                                    legacy_cursor=args.pitchshift_legacy_cursor)
+            restarts = ()
+            if np.ndim(params[1]):
+                restarts = {(piece.stop - first) // block + 1 for piece in self.laser_pieces
+                            if first <= piece.stop < first + left.size}
+            return FX.fx_pitchshift(left, right, params[0], params[1], block=block, lookahead=lookahead,
+                                    restarts=restarts)
         if effect_id == 10 and not args.no_tapestop_ex:
-            mix, speed, *beats = params[:5]
-            duration, preroll, window = (b * beat for b in beats)
-            if args.tapestop_ex_3phase:
-                return FX.fx_tapestop_ex_3phase(left, right, mix, speed, duration, preroll, window,
-                                                block=block, lookahead=lookahead)
-            return FX.fx_tapestop_ex(left, right, mix, speed, duration, preroll, window, block=block,
-                                     lookahead=lookahead, floor=args.tapestop_ex_floor)
+            mix, speed, *lengths = params[:5]
+            return FX.fx_tapestop_ex(left, right, mix, speed, *(length * beat for length in lengths), block=block,
+                                     lookahead=lookahead)
         if effect_id == 11:
             return FX.fx_laser_lpf(left, right, *params[:4], block=block, **resonance)
         if effect_id == 12:
             return FX.fx_laser_hpf(left, right, *params[:4], block=block, **resonance)
         if effect_id == 13 and not args.no_pitch_speed:
             return FX.fx_pitch_speed(left, right, *params[:3], block=block, lookahead=lookahead)
+        if effect_id == 14:
+            wet, dry, flags, position, pan, freq, q = params[:7]
+            backwards = int(flags) // 10 % 10 == 1
+            index = self._excerpt_start(int(flags) % 10, position, start) \
+                + np.arange(left.size) * (-1 if backwards else 1)
+            inside = (index >= 0) & (index < self.n)
+            piece = [np.where(inside, full[np.clip(index, 0, self.n - 1)], 0.0) for full in lookahead[:2]]
+            return FX.fx_excerpt(*out[:, first:first + left.size], piece, wet, dry, flags, pan, freq, q)
         return None
+
+    def _excerpt_start(self, unit, position, start):
+        if position < 0.0:
+            return start
+        if unit == 0:
+            measure = max(int(position) - 1, 0)
+            tick = self.tl.measure_start_tick(measure) + position % 1.0 * self.tl.measure_length(measure)
+            return int(self.tl.seconds_at(tick) * SR)
+        return int(position * SR) if unit == 1 else 0
 
     def apply_laser_effect(self, left, right, effect, knob):
         args = self.args
@@ -406,282 +534,254 @@ class Render:
 
     # -- stages -----------------------------------------------------------
 
-    def _grid_lead_samples(self, effect, start_tick):
-        if self.args.no_grid_snap or int(effect[0]) not in GRID_LOCKED or len(effect) <= 3:
-            return 0
-        return grid_lock_lead_samples(self.tl, start_tick, effect[3])
+    def _block_range(self, effect, start, stop, swept):
+        """Where an effect starts running, where its output starts being kept, and where it ends.
 
-    def _sample_range(self, start_tick, end_tick):
-        return (max(0, sample_index(self.tl, start_tick)),
-                min(self.n, sample_index(self.tl, end_tick)))
+        Effects run in whole blocks, so most carry on past the note's end.
+        """
+        block, effect_id = self.args.block, int(effect[0])
+        if effect_id in (13, 14):
+            return start, start, stop
+        if effect_id in (11, 12):
+            # The filters' first block only settles them.
+            first = start if swept else max(0, start - FILTER_MARGIN)
+            count = -(-(stop - start) // block) if swept else -(-(stop - start + 2 * FILTER_MARGIN) // block) + 1
+            return first, min(first + block, self.n), min(first + count * block, self.n)
+        # An early start keeps only the blocks that begin inside the note.
+        first = max(0, start - self.lead_samples(effect, start))
+        kept = first - (first - start) // block * block
+        if swept and effect_id == 7:
+            kept += block
+        return first, min(kept, self.n), min(first - (first - stop) // block * block, self.n)
 
-    def apply_fx_buttons(self):
-        args = self.args
-        # The engine renders all of FX-L, then all of FX-R; where they overlap, the later press is heard.
-        heard_from = np.zeros(self.n, np.int64)
-        lanes = (("FX-L", self.chart.fx[0]), ("FX-R", self.chart.fx[1]))
-        for label, notes in lanes[::-1] if args.fx_order_rl else lanes:
-            for note in notes:
-                pair_index = note.c2 - 2
-                if note.length <= 0 or pair_index < 0 or pair_index >= len(self.fxdefs):
-                    continue
-                start, stop = self._sample_range(note.tick, note.tick + note.length)
-                if stop - start < 16:
-                    continue
-
-                plan = [(effect, self._grid_lead_samples(effect, note.tick),
-                         self._live_assignment(pair_index, slot, effect, start, stop))
-                        for slot, effect in enumerate(self.fxdefs[pair_index]) if effect is not None]
-                if not plan:
-                    continue
-
-                lead_start = max(0, start - max(snap for _effect, snap, _assignment in plan))
-                if args.fx_chain_overlap:
-                    source_left, source_right = self.left, self.right
-                else:
-                    source_left, source_right = self.dry_left, self.dry_right
-                work_left, work_right = _copies(source_left, source_right, lead_start, stop)
-
-                wrote = False
-                for effect, snap, assignment in plan:
-                    offset = max(0, start - snap) - lead_start
-                    if wrote:
-                        # The pair's second effect reads the first one's output, and the source past its end.
-                        source_left, source_right = _copies(source_left, source_right, 0, None)
-                        source_left[lead_start:stop], source_right[lead_start:stop] = work_left, work_right
-                    lookahead = (source_left, source_right, lead_start + offset)
-                    piece = _copies(work_left, work_right, offset, None)
-                    if assignment is None:
-                        rendered = self.apply_button_effect(*piece, effect, note.tick, lookahead=lookahead)
-                    else:
-                        rendered = self._render_swept(*piece, effect, note.tick, lead_start + offset,
-                                                      assignment, self.param_sweep, lookahead)
-                    name = FX_NAMES.get(int(effect[0]), "?")
-                    if rendered is None:
-                        self.skipped[name] += 1
-                        continue
-                    work_left[offset:], work_right[offset:] = self.quantize_stereo(rendered)
-                    wrote = True
-                    key = "%s (%s)" % (name, label)
-                    self.applied[key] += 1
-                    if snap:
-                        self.snapped[key] += 1
-                if wrote:
-                    skip = start - lead_start
-                    heard = heard_from[start:stop] <= start
-                    if args.fx_chain_overlap:
-                        heard[:] = True
-                    heard_from[start:stop][heard] = start
-                    for channel, wet in ((self.left, work_left), (self.right, work_right)):
-                        channel[start:stop][heard] = wet[skip:][heard]
-
-    def _live_assignment(self, pair_index, slot, effect, start, stop):
-        if self.param_sweep is None:
+    def _sweep_pieces(self, span):
+        # The lasers over a span, cut to it, if one of them has C4 = 6.
+        if self.args.no_param_assign_sweep:
             return None
-        assigns = self.param_assigns.get(pair_index, [])
-        if slot < len(assigns) and 0 < assigns[slot][0] < len(effect) and self.param_sweep[1][start:stop].any():
-            return assigns[slot]
-        return None
+        cut = []
+        for piece in self.laser_pieces:
+            known = piece.tab_index <= len(self.tabdefs) or piece.tab_index == PARAM_SWEEP_EFFECT
+            if piece.start >= span.stop or piece.stop < span.start or not known:
+                continue
+            start, stop = max(span.start, piece.start), min(span.stop, piece.stop)
+            cut.append(LaserPiece(start, stop, piece.start_knob + int(piece.slope * (start - piece.start)),
+                                  piece.start_knob + int(piece.slope * (stop - piece.start)), piece.tab_index))
+        return cut if any(piece.tab_index == PARAM_SWEEP_EFFECT for piece in cut) else None
 
-    def apply_auto_tab(self):
-        for start_tick, length, pair_id in parse_auto_tab(self.sec, self.tl):
-            pair_index = pair_id - 2
-            if length <= 0 or pair_index < 0 or pair_index >= len(self.fxdefs):
+    def render_spans(self, out, spans, label, sweep=False, swept_only=False):
+        # A pair's first effect reads the boosted song, its second the buffer so far.
+        for span in spans:
+            if not 0 <= span.pair_index < len(self.fxdefs):
                 continue
-            start, stop = self._sample_range(start_tick, start_tick + length)
-            if stop - start < 16:
+            pieces = self._sweep_pieces(span) if sweep else None
+            if swept_only and pieces is None:
                 continue
-            for slot, effect in enumerate(self.fxdefs[pair_index]):
+            # A swept pair runs over the lasers' stretch of the hold, not the whole hold.
+            start, stop = (pieces[0].start, pieces[-1].stop) if pieces else (span.start, span.stop)
+            if stop - start < self.args.block:
+                continue
+            assigns = self.param_assigns.get(span.pair_index, [])
+            for slot, effect in enumerate(self.fxdefs[span.pair_index]):
                 if effect is None:
                     continue
-                name = FX_NAMES.get(int(effect[0]), "?")
-                assignment = self._live_assignment(pair_index, slot, effect, start, stop)
-                if assignment is None:
-                    self._apply_borrowed_effect(effect, name, start_tick, start, stop)
+                first, kept, last = self._block_range(effect, start, stop, pieces is not None)
+                source = self.boosted if slot == 0 else out
+                run = (*source[:, first:last], effect, start, first, (*source, first), out)
+                assignment = assigns[slot] if pieces and slot < len(assigns) else (0, 0.0, 0.0)
+                if 0 < assignment[0] < len(effect):
+                    rendered = self._render_swept(*run, pieces, *assignment)
                 else:
-                    self._apply_borrowed_effect_swept(effect, name, start_tick, start, stop, assignment,
-                                                       self.param_sweep)
+                    rendered = self.apply_button_effect(*run)
+                name = FX_NAMES.get(int(effect[0]), "?")
+                if rendered is None:
+                    self.skipped[name] += 1
+                    continue
+                out[:, kept:last] = self.quantize(np.stack(rendered)[:, kept - first:])
+                key = "%s (%s)" % (name, label)
+                self.applied[key] += 1
+                if first < start and int(effect[0]) in GRID_LOCKED:
+                    self.snapped[key] += 1
 
-    def _apply_borrowed_effect(self, effect, name, start_tick, start, stop):
-        left, right = self.left, self.right
-        lead_start = max(0, start - self._grid_lead_samples(effect, start_tick))
-        rendered = self.apply_button_effect(*_copies(left, right, lead_start, stop), effect, start_tick,
-                                            lookahead=(left, right, lead_start))
-        if rendered is None:
-            self.skipped[name] += 1
-            return
-        skip = start - lead_start
-        left[start:stop], right[start:stop] = self.quantize_stereo(rendered, skip)
-        self.applied["%s (AUTO TAB)" % name] += 1
+    def _render_swept(self, left, right, effect, start, first, lookahead, out, pieces, param_index, low, high):
+        # The laser sets one parameter, read at the first sample of each block.
+        block, effect_id = self.args.block, int(effect[0])
+        # Pitch & Speed reads its mix at every sample.
+        every = 1 if effect_id == 13 and param_index == 1 else block
+        live, level = sweep_levels(pieces, np.arange(first, first + left.size, every), closed=effect_id != 13)
+        sweep = effect_id, param_index
+        param_index = FILTER_SWEEPS.get(sweep, param_index)
+        if effect_id == 11:
+            level = 1.0 - level
+            # shortcut: the low pass starts on its other cutoff only if a C4 = 6 laser covers the whole span.
+            if live.all():
+                effect = [*effect[:3], effect[2], *effect[4:]]
+        beat = self.beat_seconds(start)
 
-    def _apply_borrowed_effect_swept(self, effect, name, start_tick, start, stop, assignment, sweep):
-        left, right = self.left, self.right
-        rendered = self._render_swept(*_copies(left, right, start, stop), effect, start_tick, start,
-                                      assignment, sweep, (left, right, start))
-        if rendered is None:
-            self.skipped[name] += 1
-            return
-        left[start:stop], right[start:stop] = self.quantize_stereo(rendered)
-        self.applied["%s (AUTO TAB sweep)" % name] += 1
+        def swept_value(level):
+            if sweep in EXPONENTIAL_SWEEPS and min(low, high) > 0.0:
+                return low * (high / low) ** level
+            value = low + (high - low) * level
+            if sweep in SECONDS_SWEEPS:
+                return value / beat
+            if sweep == (6, 6):
+                return beat / np.maximum(value, 1e-6)
+            return np.floor(value + 0.5) if sweep in WHOLE_SWEEPS else value
 
-    def _render_swept(self, left, right, effect, tick, first, assignment, sweep, lookahead):
-        param_index, low, high = assignment
-        position, active = (curve[first:first + left.size] for curve in sweep)
+        values = np.where(live, swept_value(level), effect[param_index])
         counter = self.flanger_counter
 
-        def render(value):
+        def render(value, a=0, b=None):
             self.flanger_counter = counter
             fixed = list(effect)
             fixed[param_index] = value
-            return self.apply_button_effect(left.copy(), right.copy(), fixed, tick, lookahead=lookahead)
+            return self.apply_button_effect(left[a:b], right[a:b], fixed, start, first + a,
+                                            (*lookahead[:2], first + a), out)
 
-        if int(effect[0]) == 13 and param_index == 2 and effect[3] == 1.0 and not self.args.no_pitch_speed:
-            semitones = np.where(active, low + (high - low) * np.clip(position, 0.0, 1.0), effect[2])
-            if not semitones.any():
-                return left, right
-            return FX.fx_pitch_glide(left, right, effect[1] * self.args.mix_scale, semitones, lookahead)
+        if (effect_id == 3 and param_index < 5) or (effect_id == 9 and param_index == 2) \
+                or effect_id == 13:
+            return render(values)
 
-        starts = np.arange(0, left.size, PARAM_ASSIGN_BLOCK)
-        live = np.add.reduceat(active, starts, dtype=np.int64)
-        level = np.add.reduceat(np.where(active, position, 0.0), starts) / np.maximum(live, 1)
-        level = np.clip(level, 0.0, 1.0)
-
-        if param_index == 1 + MIX_PARAM.get(int(effect[0]), 0):
-            values = np.where(live > 0, low + (high - low) * level, effect[param_index])
-            weight = np.clip(np.repeat(values, PARAM_ASSIGN_BLOCK)[:left.size] / 100.0, 0.0, 1.0)
-            if int(effect[0]) == 13:
-                weight = FX.pitch_speed_wet(weight)
+        if param_index == 1 + MIX_PARAM.get(effect_id, 0):
+            weight = np.clip(np.repeat(values, block)[:left.size] / 100.0, 0.0, 1.0)
             dry, wet = render(0.0), render(100.0)
             if dry is None or wet is None:
                 return None
             return tuple(d + weight * (w - d) for d, w in zip(dry, wet))
 
+        if effect_id in (1, 8) and param_index == 1:
+            # A new repeat count restarts the effect.
+            cuts = [0, *(np.flatnonzero(np.diff(values)) + 1), values.size]
+            parts = [render(values[a], a * block, b * block) for a, b in zip(cuts, cuts[1:])]
+            return tuple(np.concatenate(channel) for channel in zip(*parts))
+
         # Each block comes from a render of the whole span at that block's value, so the effect's own clock runs on.
         # shortcut: values snap to 64 steps to bound the renders; raise it if a slow sweep is heard stepping.
-        values = np.where(live > 0, low + (high - low) * np.round(level * 64.0) / 64.0, effect[param_index])
-        per_sample = np.repeat(values, PARAM_ASSIGN_BLOCK)[:left.size]
-        out = np.empty((2, left.size), np.float32)
+        if sweep not in WHOLE_SWEEPS:
+            values = np.where(live, swept_value(np.round(level * 64.0) / 64.0), effect[param_index])
+        per_sample = np.repeat(values, block)[:left.size]
+        result = np.empty((2, left.size), np.float32)
         for value in np.unique(values):
             rendered = render(value)
             if rendered is None:
                 return None
             chosen = per_sample == value
-            out[0][chosen], out[1][chosen] = rendered[0][chosen], rendered[1][chosen]
-        return out[0], out[1]
+            result[0][chosen], result[1][chosen] = rendered[0][chosen], rendered[1][chosen]
+        return result
 
-    def apply_lasers(self):
-        args, n = self.args, self.n
-        peak_knob = np.zeros(n, np.float32)
-        peak_disabled = np.zeros(n, bool)
-        chain = (self.left, self.right) if args.laser_chain_overlap else (self.left.copy(), self.right.copy())
-        if args.no_laser:
-            return peak_knob, peak_disabled
-
-        lanes = []
-        for label, points, mirror in (("VOL-L", self.chart.laser[0], False),
-                                      ("VOL-R", self.chart.laser[1], True)):
-            segs = laser_segments(points, mirror)
-            lane_knob = np.zeros(n, np.float32)
-            lanes.append((label, segs, lane_knob))
-            for seg in segs:
-                start, stop = self._sample_range(seg.start_tick, seg.end_tick)
-                if stop <= start:
-                    continue
-                if args.laser_easing and seg.curve in (4, 5):
-                    phase = np.arange(stop - start, dtype=np.float64) / max(stop - start, 1)
-                    eased = _apply_easing(phase, seg.curve, np.sin)
-                    ramp = (seg.start_knob + (seg.end_knob - seg.start_knob) * eased).astype(np.float32)
-                else:
-                    ramp = np.linspace(seg.start_knob, seg.end_knob, stop - start, endpoint=False,
-                                       dtype=np.float32)
-                lane_knob[start:stop] = ramp
-                if seg.tab_index != 0:
-                    peak_disabled[start:stop] = True
-
-        np.maximum(lanes[0][2], lanes[1][2], out=peak_knob)
-        left_drives = knob_owner(lanes[0][2], lanes[1][2])
-        for (label, segs, _knob), drives in zip(lanes, (left_drives, ~left_drives)):
-            if args.laser_chain_overlap:
-                drives = np.ones(n, bool)
-            for run in self._group_into_runs(segs):
-                self._apply_laser_run(run, label, chain, drives)
-        return peak_knob, peak_disabled
-
-    @staticmethod
-    def _group_into_runs(segs):
-        runs = []
-        for seg in segs:
-            previous = runs[-1][-1] if runs else None
-            if previous and previous.end_tick == seg.start_tick and previous.tab_index == seg.tab_index:
-                runs[-1].append(seg)
+    def apply_tab_runs(self, out, spans=None):
+        # Lasers with a filter or Bit Crusher; given spans, only the ones that touch them. All read the buffer as it was.
+        block = self.args.block
+        source = out.copy()
+        pieces = self.laser_pieces if spans is None else [
+            piece for piece in self.laser_pieces
+            if any(piece.start < span.stop and piece.stop >= span.start for span in spans)]
+        for run in tab_runs(pieces):
+            start, stop, tab_index = run[0].start, run[-1].stop, run[0].tab_index
+            if not 1 <= tab_index < PARAM_SWEEP_EFFECT or tab_index > len(self.tabdefs) or stop - start < block:
+                continue
+            effect = self.tabdefs[tab_index - 1]
+            # Bit Crusher skips the run's first block, the filters only use it to settle.
+            if int(effect[0]) == 3:
+                first = kept = start + block
+                last = first - (start - stop) // block * block
             else:
-                runs.append([seg])
-        return runs
+                first = max(0, start - FILTER_MARGIN)
+                kept = first + block
+                last = kept - (start - stop - 2 * FILTER_MARGIN) // block * block
+            # The knob keeps moving past the run's end, to the end of the last block.
+            positions = np.arange(first, last, block)
+            knob = np.clip(sweep_levels(run, positions)[1], 0.0, 1.0) * KNOB_MAX
+            if int(effect[0]) == 3:
+                resting = np.array([piece.start_knob == piece.end_knob == 0 for piece in run])
+                knob[resting[piece_at(run, positions)]] = np.nan
+            rendered = self.apply_laser_effect(*source[:, first:last], effect, knob)
+            name = TAB_NAMES.get(int(effect[0]), "?")
+            if rendered is None:
+                self.skipped[name] += 1
+                continue
+            out[:, kept:last] = self.quantize(np.stack(rendered)[:, kept - first:])
+            if spans is None:
+                self.applied["%s (laser)" % name] += 1
 
-    def _apply_laser_run(self, run, label, chain, drives):
-        args, tl = self.args, self.tl
-        tab_index = run[0].tab_index
-        if tab_index >= 6 or (tab_index > 0 and tab_index - 1 >= len(self.tabdefs)):
-            return
-        start_tick, end_tick = run[0].start_tick, run[-1].end_tick
-        if end_tick <= start_tick:
-            return
-        start, stop = self._sample_range(start_tick, end_tick)
-        if stop - start < args.block:
-            return
-        if tab_index == 0:
-            self.applied["PeakFilter (%s)" % label] += 1
-            return
+    def _hold_spans(self, notes):
+        spans = [Span(max(0, sample_index(self.tl, note.tick)),
+                      min(self.n, sample_index(self.tl, note.tick + note.length)), note.c2 - 2)
+                 for note in notes if note.length > 0]
+        return [span for span in spans if span.stop > span.start]
 
-        base = tl.seconds_at(start_tick)
-        knob = []
-        for seg in run:
-            start_seconds = max(tl.seconds_at(seg.start_tick) - base, 0.0)
-            if args.laser_easing and seg.curve in (4, 5):
-                duration = max(tl.seconds_at(seg.end_tick) - base, 0.0) - start_seconds
-                nsteps = max(2, int(duration * SR / max(args.block, 1)))
-                for k in range(nsteps):
-                    phase = _apply_easing(k / float(nsteps), seg.curve)
-                    value = seg.start_knob + (seg.end_knob - seg.start_knob) * phase
-                    knob.append((start_seconds + duration * (k / float(nsteps)), value))
-            else:
-                knob.append((start_seconds, seg.start_knob))
-        knob.append((max(tl.seconds_at(run[-1].end_tick) - base, 0.0), run[-1].end_knob))
+    def _copy_custom_track(self, out, spans):
+        for span in spans:
+            if span.pair_index == CUSTOM_TRACK_FX - 2 and self.custom_track is not None:
+                track = self.custom_track[:, span.start:span.stop]
+                out[:, span.start:span.start + track.shape[1]] = track
 
-        effect = self.tabdefs[tab_index - 1]
-        source_left, source_right = (chain if args.laser_mode == "chain" else (self.dry_left, self.dry_right))
-        rendered = self.apply_laser_effect(*_copies(source_left, source_right, start, stop), effect, knob)
-        name = TAB_NAMES.get(int(effect[0]), "?")
-        if rendered is None:
-            self.skipped[name] += 1
-            return
-
-        left, right = self.left, self.right
-        if args.laser_mode == "add":
-            # Both lasers' deltas from the dry track are summed onto the chain.
-            left[start:stop] = self.quantize_stage(left[start:stop] + rendered[0] - self.dry_left[start:stop])
-            right[start:stop] = self.quantize_stage(
-                right[start:stop] + rendered[1] - self.dry_right[start:stop])
-        else:
-            mask = drives[start:stop]
-            for channel, wet in zip((left, right), self.quantize_stereo(rendered)):
-                channel[start:stop][mask] = wet[mask]
-        self.applied["%s (%s)" % (name, label)] += 1
-
-    def paramq_knob(self, peak_knob, peak_disabled):
+    def render_music(self):
+        # Like the engine: render the song once per combination of held button and laser, then switch between
+        # them. The order matters, because one flanger LFO runs through every render.
         args = self.args
-        knob = peak_knob.copy()
-        if not args.peak_always:
-            knob[peak_disabled] = 0.0
-        delay_samples = int(round(args.peak_delay * SR))
-        if delay_samples > 0:
-            knob = np.concatenate([np.zeros(delay_samples, np.float32), knob[:-delay_samples]])
+        held = [[] if args.no_fx else self._hold_spans(notes) for notes in self.chart.fx]
+        plain, with_laser = [], []
+        for label, spans in zip(("FX-L", "FX-R"), held):
+            out = self.boosted.copy()
+            self.render_spans(out, spans, label)
+            self._copy_custom_track(out, spans)
+            plain.append(out)
+            out = out.copy()
+            self.render_spans(out, spans, label + " sweep", sweep=True, swept_only=True)
+            self.apply_tab_runs(out, spans)
+            self._copy_custom_track(out, spans)
+            with_laser.append(out)
+
+        laser = self.boosted.copy()
+        self.apply_tab_runs(laser)
+        auto = [] if args.no_auto_tab else [
+            Span(max(0, sample_index(self.tl, tick)), min(self.n, sample_index(self.tl, tick + length)), pair_id - 2)
+            for tick, length, pair_id in parse_auto_tab(self.sec, self.tl)]
+        if auto:
+            out = self.boosted.copy()
+            self.render_spans(out, auto, "AUTO TAB", sweep=True)
+            self.apply_tab_runs(out, auto)
+            for span in auto:
+                for target in (laser, *with_laser):
+                    target[:, span.start:span.stop] = out[:, span.start:span.stop]
+
+        # The button pressed last is heard, FX-R if both went down together.
+        pressed = np.full((2, self.n), -1, np.int32)
+        for lane, spans in enumerate(held):
+            pressed_at = released_at = -1
+            for span in spans:
+                # Holds that touch count as one press.
+                if span.start != released_at:
+                    pressed_at = span.start
+                pressed[lane, span.start:span.stop] = pressed_at
+                released_at = span.stop
+        heard = np.where(pressed.max(0) < 0, 0, np.where(pressed[1] >= pressed[0], 2, 1))
+        heard += 3 * self.laser_active
+        for index, version in enumerate((*plain, laser, *with_laser), 1):
+            chosen = heard == index
+            self.left[chosen], self.right[chosen] = version[0][chosen], version[1][chosen]
+
+    def paramq_knob(self):
+        # Knob values wait in a queue. A laser with its own effect silences the EQ at once, and empties the
+        # queue when it gets to the front, taking the values queued behind it.
+        args = self.args
+        delay = int(round(args.peak_delay * SR))
+        live = self.laser_active.copy()
+        silent = np.zeros(self.n, bool)
+        edges = np.flatnonzero(np.diff(self.own_effect, prepend=False, append=False)).reshape(-1, 2)
+        for start, stop in [] if args.peak_always else edges.tolist():
+            silent[start:stop] = True
+            ahead = np.flatnonzero(live[max(0, start - delay):start])
+            emptied = max(0, start - delay) + int(ahead[-1]) + delay if ahead.size else stop
+            live[start:max(stop, emptied)] = False
+        knob = np.concatenate([np.zeros(delay, np.float32), self.laser_knob * live])[:self.n]
+        knob[silent] = 0.0
         return knob
 
     def apply_music_duck(self, knob):
         args = self.args
-        per_block = knob[::args.block].astype(np.int32)
-        step = np.inf if args.duck_rate is None else args.duck_rate * args.block / float(SR)
+        per_block = self.knob_per_block(knob).astype(np.int32)
+        step = np.inf if args.duck_rate is None else args.duck_rate * LIVE_BLOCK / float(SR)
         gains = np.empty(per_block.size, np.float64)
         gain = 1.0
         for i, knob_value in enumerate(per_block):
@@ -689,29 +789,27 @@ class Render:
                 target = FX.peak_duck_target(knob_value)
                 gain += max(-step, min(step, target - gain))
             gains[i] = gain
-        envelope = np.repeat(gains, args.block)[:self.n].astype(np.float32)
+        envelope = np.repeat(gains, LIVE_BLOCK)[:self.n].astype(np.float32)
         self.left *= envelope
         self.right *= envelope
 
     def knob_per_block(self, knob):
-        block = self.args.block
-        block_count = (self.n + block - 1) // block
-        sampled = knob[::block][:block_count]
-        if sampled.size < block_count:
-            sampled = np.concatenate([sampled, np.zeros(block_count - sampled.size, np.float32)])
-        return sampled
+        # Read mid-block, so holding the value for a block adds no lag to the delay.
+        return knob[np.minimum(np.arange(0, self.n, LIVE_BLOCK) + LIVE_BLOCK // 2, self.n - 1)]
 
     def _print_paramq_activity(self, knob_per_block):
-        block = self.args.block
         active = int((knob_per_block >= FX.PEAK_KNOB_DEADZONE).sum())
         print("device ParamEq: active in %d/%d blocks (%.1f s), peak knob %d\n"
-              % (active, knob_per_block.size, active * block / float(SR), int(knob_per_block.max())))
+              % (active, knob_per_block.size, active * LIVE_BLOCK / float(SR), int(knob_per_block.max())))
 
     def apply_device_paramq(self, knob_per_block):
         args = self.args
         self.left[:], self.right[:] = FX.fx_laser_peak(
-            self.left, self.right, block=args.block, knob_per_block=knob_per_block,
+            self.left, self.right, block=LIVE_BLOCK, knob_per_block=knob_per_block,
             gain_scale=args.peak_gain_scale, max_gain_db=args.peak_max_gain)
+        # Its output is clipped at full scale, so the duck lowers music that has already clipped.
+        for channel in (self.left, self.right):
+            np.clip(channel, -32768.0, 32767.0, out=channel)
 
     def mix_layered_se(self, folder):
         args, tl, n = self.args, self.tl, self.n
@@ -740,7 +838,7 @@ class Render:
 
         slam_onsets = []
         for points in self.chart.laser:
-            slam_onsets += [sample_index(tl, before.tick) for before, after in zip(points, points[1:])
+            slam_onsets += [sample_index(tl, before.tick) + SLAM_DELAY for before, after in zip(points, points[1:])
                             if before.tick == after.tick and abs(before.pos - after.pos) > 1e-6
                             and before.node_type != 2]
         slam_onsets = sorted({o for o in slam_onsets if 0 <= o < n})
@@ -753,7 +851,7 @@ class Render:
                 idx = note.c2
                 if note.length != 0 or not (1 <= idx <= 14) or idx >= len(bank):
                     continue
-                onset = sample_index(tl, note.tick)
+                onset = sample_index(tl, note.tick) + CHIP_DELAY
                 if 0 <= onset < n:
                     chips[idx].append(onset)
                     counts["FX chip %d %s (%s) @ %.4f"
@@ -769,25 +867,23 @@ class Render:
     def apply_chain(self, folder):
         args = self.args
         self.param_assigns = parse_param_assign(self.sec)
-        self.param_sweep = None if args.no_param_assign_sweep else param_sweep_curve(self.chart, self.n)
-        if not args.no_fx:
-            self.apply_fx_buttons()
-        if not args.no_auto_tab:
-            self.apply_auto_tab()
+        self.laser_pieces, self.laser_knob, self.laser_active, self.own_effect = merged_laser(self.chart, self.n)
+        if args.no_laser:
+            self.laser_pieces, self.laser_active = [], np.zeros(self.n, bool)
+        self.applied["PeakFilter (laser)"] = sum(run[0].tab_index == 0 for run in tab_runs(self.laser_pieces))
+        self.render_music()
 
-        peak_knob, peak_disabled = self.apply_lasers()
-
+        # EQ slot 0 sits on the music path, upstream of the duck and the SE voices.
         knob_per_block = None
         if not (args.no_laser or args.no_peak):
-            knob = self.paramq_knob(peak_knob, peak_disabled)
-            if not args.no_duck:
-                self.apply_music_duck(knob)
+            knob = self.paramq_knob()
             knob_per_block = self.knob_per_block(knob)
             self._print_paramq_activity(knob_per_block)
-        # EQ slot 0 sits on the music path, upstream of the SE voices.
-        if knob_per_block is not None and not args.peak_post_se:
-            self.apply_device_paramq(knob_per_block)
-            knob_per_block = None
+            if not args.peak_post_se:
+                self.apply_device_paramq(knob_per_block)
+                knob_per_block = None
+            if not args.no_duck:
+                self.apply_music_duck(knob)
 
         if not args.no_se:
             self.mix_layered_se(folder)
@@ -833,42 +929,16 @@ def build_arg_parser():
                     help="per-block coefficient/LFO update size in frames "
                          "(the engine uses the audio callback size; 512 measured "
                          "closest against a capture)")
-    ap.add_argument("--wobble-persist", action="store_true",
-                    help="diagnostic: carry Wobble's LFO counter across notes "
-                         "instead of restarting it at each one. The wrapper "
-                         "zeroes the counter per note (0x1806329eb), so this is "
-                         "the wrong model - it exists to A/B the difference")
     ap.add_argument("--no-grid-snap", action="store_true",
                     help="diagnostic: start grid-locked effects at the note "
                          "instead of at the previous grid boundary. The engine "
                          "snaps (FUN_18062e310), so this is the wrong model - it "
                          "exists to A/B the difference. See audio_engine.md 5.2")
-    ap.add_argument("--tapestop-ex-floor", type=float, default=FX.TAPESTOP_EX_FLOOR,
-                    help="level Tape Stop Ex's envelope ramps up FROM, 0..1 "
-                         "(default %(default)g). The engine keeps this in a "
-                         "struct field nothing was traced to, so it is the one "
-                         "fitted number in that effect rather than a "
-                         "transcribed one - see audio_engine.md 4.6b")
     ap.add_argument("--wobble-legacy-period", action="store_true",
                     help="diagnostic: treat Wobble's C6 as a period in beats "
                          "rather than a rate in cycles per beat. The wrapper "
                          "takes its reciprocal, so this is the wrong model - it "
                          "exists to A/B the difference")
-    ap.add_argument("--gate-hard-binary", action="store_true",
-                    help="diagnostic: Gate as a plain 50%% duty cycle instead "
-                         "of the transcribed 16-entry pattern table (audio_engine.md 9.3)")
-    ap.add_argument("--bitcrush-continuous", action="store_true",
-                    help="diagnostic: BitCrusher's hold grid runs once across "
-                         "the whole segment instead of realigning every block "
-                         "(audio_engine.md 9.3)")
-    ap.add_argument("--laser-easing", action="store_true",
-                    help="diagnostic: apply the laser's C7 curve type to the "
-                         "knob value, not just linear interpolation of "
-                         "position (audio_engine.md 9.3)")
-    ap.add_argument("--tapestop-ex-3phase", action="store_true",
-                    help="diagnostic: model Tape Stop Ex as attack/hold/release "
-                         "instead of this project's preroll/spin-up "
-                         "(audio_engine.md 9.3)")
     ap.add_argument("--no-param-assign-sweep", action="store_true",
                     help="skip #TAB PARAM ASSIGN INFO's laser-driven parameter "
                          "sweep on #TRACK AUTO TAB spans (a C4=6 laser drives "
@@ -883,45 +953,16 @@ def build_arg_parser():
                     help="diagnostic: leave Pitch Shift (.vox id 9) notes dry, "
                          "which is what this renderer did before 4.10 was "
                          "transcribed. Exists to A/B the implementation")
-    ap.add_argument("--laser-chain-overlap", action="store_true",
-                    help="diagnostic: let a second laser run read what the "
-                         "first one wrote, so VOL-L and VOL-R stack. The engine "
-                         "snapshots its source once before dispatching any run "
-                         "(FUN_18062ef70), so this is the wrong model - it "
-                         "doubles every overlapping laser. Exists to A/B it")
-    ap.add_argument("--fx-chain-overlap", action="store_true",
-                    help="diagnostic: let a second FX-button note read what the "
-                         "first one wrote, instead of the dry track. The engine "
-                         "restores the generator's source between notes "
-                         "(FUN_18062e3d0), so this is the wrong model - it "
-                         "doubles every simultaneous FX-L/FX-R hold. Exists to "
-                         "A/B the difference")
-    ap.add_argument("--fx-order-rl", action="store_true",
-                    help="diagnostic: process FX-R before FX-L, so FX-L wins "
-                         "where the two overlap. Which note the engine puts "
-                         "last is the order of the list at gen+0x20, which was "
-                         "not traced")
     ap.add_argument("--no-pitch-speed", action="store_true",
                     help="diagnostic: leave composite kind 14 (.vox id 13) "
                          "notes dry, which is what this renderer did before "
-                         "4.11. Worth having: the parameter contract is "
-                         "transcribed but the phase vocoder underneath is a "
-                         "stand-in for PhaseGear, not a transcription of it")
-    ap.add_argument("--pitchshift-legacy-cursor", action="store_true",
-                    help="diagnostic: advance Pitch Shift's input cursor by a "
-                         "running TOTAL of hops rather than the current pass's "
-                         "hop, an early misreading of the disassembly that "
-                         "makes the read position accelerate through a held "
-                         "note. Measured -0.8 dB against the default over 8 "
-                         "charts; kept only to reproduce that (audio_engine.md 4.10)")
+                         "4.11 was transcribed. Exists to A/B the implementation")
     ap.add_argument("--no-auto-tab", action="store_true",
                     help="skip #TRACK AUTO TAB spans, where a laser borrows an "
                          "FX-button effect pair (33.8%% of charts use this). "
                          "Applying them is worth +1.07 dB over these spans and "
                          "helped on 11 of 11 charts measured, so it is on by "
-                         "default - but note the paired #TAB PARAM ASSIGN INFO "
-                         "parameter sweep is still unimplemented, so borrowed "
-                         "effects run at their authored parameters only")
+                         "default")
     ap.add_argument("--no-fx", action="store_true", help="skip FX-button effects")
     ap.add_argument("--no-laser", action="store_true", help="skip laser effects")
     ap.add_argument("--dry", default=None,
@@ -939,15 +980,13 @@ def build_arg_parser():
                     help="override the level for FX chip samples. By default each "
                          "sample uses the gain in its own S3V0 header (-13.00 dB "
                          "-> 0.2239 for general_sampler[2..13]) times --se-trim")
-    ap.add_argument("--se-trim", type=float, default=1.2,
-                    help="global multiplier on every header-derived SE gain "
-                         "(default %(default)g). This is the one fudge factor left: "
-                         "the headers put the slam at 0.5513 but the capture fits "
-                         "best at ~0.69, and the ~2 dB between them is unexplained "
-                         "(specs/audio_engine.md 6.1.4). Set 1.0 to hear exactly what the files say")
+    ap.add_argument("--se-trim", type=float, default=1.0,
+                    help="multiplier on every gain read from the sample files "
+                         "(default %(default)g, the level the current game plays; recordings "
+                         "of older versions sit nearer 1.3, see specs/audio_engine.md 6.1.4)")
     ap.add_argument("--peak-delay", type=float, default=PEAK_DELAY,
                     help="seconds the knob value lags before it reaches the device "
-                         "ParamEq (default %g, the engine's queue threshold)"
+                         "ParamEq (default %g: the engine's 80 ms queue, then the next frame)"
                          % PEAK_DELAY)
     ap.add_argument("--duck-rate", type=float, default=None,
                     help="diagnostic: chase the music-voice duck at this many gain "
@@ -969,11 +1008,6 @@ def build_arg_parser():
     ap.add_argument("--no-duck", action="store_true",
                     help="skip the music-voice gain the game applies alongside the "
                          "default laser EQ")
-    ap.add_argument("--laser-mode", choices=("chain", "dry", "add"), default="chain",
-                    help="how laser effects combine with FX-button output: chain = "
-                         "laser processes the FX result (default); dry = laser "
-                         "processes the dry track and overwrites; add = both process "
-                         "dry and their deltas are summed")
     ap.add_argument("--mix-scale", type=float, default=1.0,
                     help="diagnostic: multiply every effect's wet/dry mix parameter")
     ap.add_argument("--no-stage-clip", action="store_true",
@@ -1082,7 +1116,9 @@ def main(argv=None):
     print("track : %d frames (%.2f s) @ %d Hz" % (left.size, left.size / float(SR), SR))
 
     chart = vox.load(os.path.join(folder, vox_name))
-    render = Render(args, chart, left, right)
+    custom = os.path.splitext(s3v)[0] + "_fx.s3v"
+    custom_track = np.stack(decode_audio(custom, what="FX track")) if os.path.exists(custom) else None
+    render = Render(args, chart, left, right, custom_track)
     print_effect_tables(chart, render.fxdefs, render.tabdefs)
 
     render.apply_chain(folder)

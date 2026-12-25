@@ -49,7 +49,7 @@ Report:
 * Every other effect: should be flat (under about 0.02 dB, no chart moving materially). Anything else is a finding.
 * The `ALL` row, for overall direction only.
 
-Adopt if the target improves and nothing else regresses. An even split inside noise is "inconclusive"; record it that way (see `audio_engine.md` §9.3) and don't ship it. If the change is a modelling choice rather than a fix, add a flag in `render_chart.py` and A/B both, like `--laser-mode`, `--no-grid-snap` and `--tapestop-ex-floor`.
+Adopt if the target improves and nothing else regresses. An even split inside noise is "inconclusive"; record it that way (see `audio_engine.md` §9.3) and don't ship it. If the change is a modelling choice rather than a fix, add a flag in `render_chart.py` and A/B both, like `--no-grid-snap` and `--duck-hold`.
 
 ## Reading the metric
 
@@ -62,7 +62,12 @@ Adopt if the target improves and nothing else regresses. An even split inside no
 ## Gotchas
 
 * Score PCM. `render_chart.py` defaults to `.ogg`; pass a `.wav` name when rendering by hand. The check scripts handle this.
-* `check_all_charts.py` runs without `--peak-gain-scale`, `--peak-max-gain` (§7.1) and `--filter-max-resonance` (§4.1b), so it scores the tamed defaults. Fine for before/after if both runs match. To reproduce the transcribed model, pass `--extra="--peak-gain-scale 1.0 --peak-max-gain 15 --filter-max-resonance 99"` to both runs.
+* The captures come from an older game version. It plays the layered samples about 1.3 times louder (`--se-trim 1.3`) and ignores a C4=6 laser that ends exactly where a hold starts (§6.3), which shifts the Flanger in charts that have one. Those rows score low with a correct render.
+* Pass the same `--se-trim` to both runs when its default changed in between.
+* The score isn't level-independent. Four of the 46 bands, all at the bottom, are narrower than an FFT bin and always read 0, so each adds the render's level offset as error. A change that makes a stretch 1 dB louder or quieter moves its score by about 4/46 of a dB with nothing wrong. Leave those bands out before judging a drop under about 0.2 dB.
+* The default laser EQ runs live, so its delay differs between recordings: 81 ms on kamui, 100 ms or more on hello_planet and valkyrie_assault. Compare with `--peak-delay` set to the recording's own delay before blaming a drop in a chart with many C4=0 lasers on something else.
+* Slams and chips are the same: the render plays them on the note, but captures range from -13 to +12 ms, and videos of the current game average 7 ms for slams and 11 ms for chips. Every effect with a slam ringing over it moves with that, so a small drop spread over many effects in one chart is usually the capture's own delay.
+* The captures also lack two things the current game does: clipping the laser EQ at full scale before the duck, and playing a laser filter that rests at knob 0 (evidence 7.6).
 * Its CSV has no `laser` or `idle` row, so it can't see changes to the tab-laser filters or device ParamEq. Re-render both ways and read the `laser` row of `check_one_chart.py`. A flat aggregate proves nothing there.
 * Block size (`-b`) changes output. Keep it the same between runs.
 * Effects that rarely fire, like Tape Stop Ex, look inert over note spans. Score the frames where they're live.

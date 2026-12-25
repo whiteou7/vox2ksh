@@ -158,6 +158,7 @@ Single timing defining the end of the chart. This is the arcade chart's official
 | `11` | Low Pass Filter              |
 | `12` | High Pass Filter             |
 | `13` | Pitch & Speed                |
+| `14` | Excerpt                      |
 
 + The number of columns per line depends on the effect type. Exact per-type column order:
 
@@ -168,16 +169,19 @@ Single timing defining the end of the chart. This is the arcade chart's official
     7  -> %d, %f,  %d                      8  -> %d, %d, %f, %f, %f, %f, %f, %f
     9  -> %d, %f,  %f                      10 -> %d, %f, %f, %f, %f, %f
     11 -> %d, %f,  %f, %f, %f              12 -> %d, %f, %f, %f, %f
-    13 -> %d, %f,  %f, %f
+    13 -> %d, %f,  %f, %f                  14 -> %d, %f, %f, %d, %f, %f, %f, %f
     ```
 
 + **Id 13 is `mix%, pitch in semitones, speed multiplier`** — the engine's own routine is named `ApplyPitchAndSpeed` and each of the three columns is only honoured when it differs from its neutral value (`100`, `0`, `1`), so the very common row `13, 100.00, 0.00, 1.00` is an inert pair filler. Speed is a playback-rate multiplier on the source, independent of pitch: `2` plays the region twice as fast, `0.5` half, `0` freezes it. See [`audio_engine.md`](audio_engine.md) §4.11.
+
++ **Id 14 is `wet%, dry%, flags, position, pan, cutoff, Q`**. It mixes a piece from elsewhere in the song over the note. `flags` is read digit by digit: ones = unit of `position` (0 measure, 1 seconds), tens = 1 to play backwards, hundreds = 1 to use the dry column, thousands = 1 low pass or 2 high pass. A negative position starts at the note itself. Example from `2413_no1_hommarju`: `14, 100.00, 1.00, 0, 28.75, 0.50, 0.00, 0.00` replaces the note with the audio from three quarters into measure 28. See [`audio_engine.md`](audio_engine.md) §4.12.
 
 + **Units are not uniform, and are not all seconds.** Period/length fields are mostly in **beats** (converted with `60/BPM` by each effect's wrapper), but not all:
 
     | effect | field | unit |
     |---|---|---|
     | Retrigger / Echo | length | beats |
+    | Echo | lead (7th field) | beats, how long before the note the repeats start; `0.00` in every chart |
     | Gate | period | beats |
     | Side Chain | period | beats |
     | Wobble | rate | **cycles per beat** — a rate, not a period; the wrapper takes its reciprocal |
@@ -304,7 +308,7 @@ Empty for all charts; purpose unknown.
         + `12`: Male "hey"
         + `13`: Male "yeah"
         + `14`: Fireworks
-    + For **hold** notes, the index of an effect defined in `#FXBUTTON EFFECT INFO`. This is **2-indexed** (`2` is the first effect)
+    + For **hold** notes, the index of an effect defined in `#FXBUTTON EFFECT INFO`. This is **2-indexed** (`2` is the first effect). `254` plays the same stretch of the song's `<song>_fx.s3v` instead
 + C3: (v12?) (Optional) Cells per chain contributed by a hold note. If unspecified, defaults to 12 for BPMs $< 255$ and 24 for BPMs $\geq 255$.
 
 ### `#TRACK3`/`#TRACK4`/`#TRACK5`/`#TRACK6`
@@ -440,5 +444,4 @@ Things this document does not settle. Everything above is what the format does; 
 + **`#LOCKED_SPCONTROLER`'s purpose** — parses like `#SPCONTROLER`, but why a separate locked section exists is unknown.
 + **`#REVERB EFFECT PARAM`** — empty in every chart.
 + **`AIRL_ScaX`/`AIRR_ScaX`**, and whether `BAR` works without `BAROFF`.
-+ **Echo's 7th field (id 8).** Described as a grid alignment / update period, but the Echo wrapper demonstrably does not call the grid snap, so that reading is at best imprecise. It is `0.00` on every row of every chart examined.
 + **Id 13's fourth parameter function.** The wrapper builds four `std::function<float(float)>` for the routine, not three: mix, pitch, speed, and a *time* function that remaps the note's 0..1 progress before the other three are sampled at it. In this build that fourth one is the identity lambda at `0x1802be750`, so nothing exercises it. See [`audio_engine.md`](audio_engine.md) §4.11.

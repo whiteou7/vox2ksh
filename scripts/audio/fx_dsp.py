@@ -166,8 +166,11 @@ def fx_peak(L, R, mix, freq, q, block=64):
 
 
 def _knob_curve(knob, nblocks, block):
-    if not knob:
+    # knob is one value per block, or (time, value) pairs.
+    if knob is None:
         return lambda b: 0.0
+    if isinstance(knob, np.ndarray):
+        return lambda b: float(knob[b])
     ts = np.array([k[0] for k in knob], dtype=np.float64)
     vs = np.array([k[1] for k in knob], dtype=np.float64)
     bt = (np.arange(nblocks) * block) / float(SR)
@@ -310,27 +313,23 @@ def fx_laser_peak(L, R, knob=None, block=64, knob_per_block=None,
     return outL, outR
 
 
-def fx_laser_bitcrush(L, R, mix, _rate_unused, knob=None, block=64):
+def fx_laser_bitcrush(L, R, mix, rate, knob=None, block=64):
+    # A knob of NaN keeps the rate last in use: the authored one until the knob has moved.
+    rate = int(rate)
     nb = (L.size + block - 1) // block
     kv = _knob_curve(knob, nb, block)
     outL, outR = L.copy(), R.copy()
     for bi, (i, j) in enumerate(blocks(L.size, block)):
-        vn = clampf(kv(bi) * INV_127, 0.0, 1.0)
-        rate = int(vn * 29.0 + 1.0)
+        if knob is not None and not math.isnan(kv(bi)):
+            rate = int(clampf(kv(bi) * INV_127, 0.0, 1.0) * 29.0 + 1.0)
         outL[i:j], outR[i:j] = fx_bitcrush(L[i:j], R[i:j], mix, rate, block=block)
     return outL, outR
 
 
-def fx_bitcrush(L, R, mix, rate, block=64, continuous=False):
+def fx_bitcrush(L, R, mix, rate, block=64):
     m = mixof(mix)
     rate = int(clampf(int(rate), 1, 30))
     outL, outR = L.copy(), R.copy()
-    if continuous:
-        loc = np.arange(L.size)
-        src = loc - (loc % rate)
-        outL[:] = (1.0 - m) * L + m * L[src]
-        outR[:] = (1.0 - m) * R + m * R[src]
-        return outL.astype(np.float32), outR.astype(np.float32)
     for i, j in blocks(L.size, block):
         loc = np.arange(j - i)
         src = i + (loc - (loc % rate))
@@ -339,30 +338,51 @@ def fx_bitcrush(L, R, mix, rate, block=64, continuous=False):
     return outL.astype(np.float32), outR.astype(np.float32)
 
 
+def per_block(value, count):
+    return np.broadcast_to(np.asarray(value, np.float64), count)
+
+
+def cycle_clock(lengths, block, n, restart=False):
+    # Position in a cycle whose length, one per block, may change with the tempo. A position past the end of a
+    # shorter cycle wraps round, or starts over if restart is set.
+    clock = np.empty(n, np.int64)
+    at = 0
+    cuts = [0, *(np.flatnonzero(np.diff(lengths)) + 1).tolist(), lengths.size]
+    for a, b in zip(cuts, cuts[1:]):
+        i, j = a * block, min(b * block, n)
+        length = int(lengths[a])
+        if restart:
+            at = min(at, length - 1)
+        clock[i:j] = (at + np.arange(j - i)) % length
+        at = int(clock[j - 1]) + 1
+    return clock
+
+
 def fx_retrigger(L, R, mix, length_sec, feedback, count, gate, release, block=64):
+    # length_sec may hold one value per block.
     m = mixof(mix)
-    ln = clampf(float(length_sec), 0.1, 8.0)
+    n = L.size
+    ln = np.clip(per_block(length_sec, -(-n // block)), 0.1, 8.0)
     fb = clampf(float(feedback), 0.1, 1.0)
     cnt = int(clampf(int(count), 1, 32))
     gt = clampf(float(gate), 0.1, 1.0)
     rel = clampf(float(release), 0.0, 1.0)
 
-    seg = max(int(ln * SR) // cnt, 1)
-    gate_len = int(seg * gt)
-    fade_len = int(gate_len * rel)
+    segs = np.maximum((ln * SR).astype(np.int64) // cnt, 1)
+    t = cycle_clock(segs * cnt, block, n)
+    seg = np.repeat(segs, block)[:n]
+    gate_len = (seg * gt).astype(np.int64)
+    fade_len = (gate_len * rel).astype(np.int64)
     gtab = np.array([fb ** k for k in range(32)], dtype=np.float32)
 
-    n = L.size
-    t = np.arange(n) % (seg * cnt)
     rep = t // seg
     rem = t % seg
     src = np.maximum(np.arange(n) - rep * seg, 0)
 
     env = gtab[rep]
-    if fade_len > 0:
-        tail = rem > (gate_len - fade_len)
-        f = 1.0 - ((rem - gate_len) + fade_len) / float(fade_len)
-        env = np.where(tail, env * np.clip(f, 0.0, 1.0), env)
+    tail = (fade_len > 0) & (rem > gate_len - fade_len)
+    f = 1.0 - ((rem - gate_len) + fade_len) / np.maximum(fade_len, 1)
+    env = np.where(tail, env * np.clip(f, 0.0, 1.0), env)
     env = np.where(rem > gate_len, 0.0, env)
 
     outL = (1.0 - m) * L + m * L[src] * env
@@ -373,310 +393,215 @@ def fx_retrigger(L, R, mix, length_sec, feedback, count, gate, release, block=64
 DEFAULT_GATE_PATTERN = [32, 4] * 8          # the constant at 0x180933e50
 
 
-def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64, hard_binary=False):
+def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64):
+    # period_sec may hold one value per block. The gain changes at most once in a block.
     m = mixof(mix)
     steps = int(clampf(int(steps), 1, 32))
-    period = clampf(float(period_sec), 0.1, 4.0) * SR
-    step_len = max(int(period) // steps, 1)
-
+    pat = pattern or DEFAULT_GATE_PATTERN
     n = L.size
-    t = np.arange(n) % int(period)
-    idx = t // step_len
-    idx = np.where(idx > 15, idx - 16, idx)
+    periods = per_block(period_sec, -(-n // block))
+    g = np.empty(n, np.float32)
 
-    if hard_binary:
-        g = (idx % 2 == 0).astype(np.float32)
-    else:
-        pat = np.array(pattern or DEFAULT_GATE_PATTERN, dtype=np.float64)
-        idx = np.clip(idx, 0, len(pat) - 1)
-        g = (pat[idx] * 0.0322).astype(np.float32)
+    def level(step):
+        return pat[min(step - 16 if step > 15 else step, len(pat) - 1)] * 0.0322
 
-    outL = (1.0 - m) * L + m * L * g
-    outR = (1.0 - m) * R + m * R * g
-    return outL.astype(np.float32), outR.astype(np.float32)
+    counter = 0
+    for period_sec, (i, j) in zip(periods, blocks(n, block)):
+        period = int(clampf(period_sec, 0.1, 4.0) * SR)
+        step_len = max(period // steps, 1)
+        after = counter + block
+        change = min(i + block - after % step_len, j)
+        g[i:change] = level(counter // step_len)
+        g[change:j] = level(after // step_len)
+        if counter // step_len == after // step_len:
+            g[i:j] = level(counter // step_len)
+        counter = after - period if after > period else after
+
+    return ((1.0 - m) * L + m * L * g).astype(np.float32), ((1.0 - m) * R + m * R * g).astype(np.float32)
+
+
+def _tape_index(count, position, span, speed):
+    # Read positions of a tape that slows from full speed over span samples.
+    index = np.empty(count, np.int64)
+    phase = 0.0
+    for i in range(count):
+        if phase < 1.0:
+            phase += position * speed / span + 1.0
+            position += 1
+        index[i] = position
+        phase -= 1.0
+    return index
 
 
 def fx_tapestop(L, R, mix, speed, dur_sec, block=64):
     m = mixof(mix)
     speed = clampf(float(speed), 1.0, 10.0)
-    dur = clampf(float(dur_sec), 0.1, 2.0)
-    total = dur * SR
-    step = 1.0 / total
-
-    n = L.size
-    outL, outR = L.copy(), R.copy()
-    idx = 0
-    frac = 0.0
-    written = 0
-    for i in range(n):
-        if written + 1 >= total:
-            outL[i] = (1.0 - m) * L[i]
-            outR[i] = (1.0 - m) * R[i]
-            continue
-        if frac < 1.0:
-            before = idx
-            idx += 1
-            frac += before * step * speed + 1.0
-        env = 1.0 - written * step
-        s = min(idx, n - 1)
-        outL[i] = (1.0 - m) * L[i] + m * L[s] * env
-        outR[i] = (1.0 - m) * R[i] + m * R[s] * env
-        written += 1
-        frac -= 1.0
-    return outL, outR
+    total = clampf(float(dur_sec), 0.1, 2.0) * SR
+    # The end is tested once per block, so the block that would cross it is already silent.
+    live = min(L.size, (math.ceil(total / block) - 1) * block)
+    index = _tape_index(live, -1, total, speed)
+    env = 1.0 - np.arange(live) / total
+    out = []
+    for x in (L, R):
+        y = (1.0 - m) * x
+        y[:live] += m * x[index] * env
+        out.append(y.astype(np.float32))
+    return tuple(out)
 
 
-TAPESTOP_EX_FLOOR = 0.5
-
-
-def fx_tapestop_ex(L, R, mix, speed, dur_sec, preroll_sec, window_sec,
-                   floor=None, block=64, lookahead=None):
+def fx_tapestop_ex(L, R, mix, speed, dur_sec, preroll_sec, window_sec, block=64, lookahead=None):
+    # Winds down over dur, stays silent until preroll, then spins back up to the live track over window.
     m = mixof(mix)
     speed = clampf(float(speed), 1.0, 10.0)
+    dur = clampf(float(dur_sec), 0.1, 2.0) * SR
     window = clampf(float(window_sec), 0.1, 2.0) * SR
     preroll = int(max(float(preroll_sec), 0.0) * SR)
-    floor = TAPESTOP_EX_FLOOR if floor is None else float(floor)
-
     n = L.size
-    outL, outR = L.copy(), R.copy()
-    if window <= 0.0 or n <= 0:
-        return outL, outR
+    full_left, full_right, at = lookahead or (L, R, 0)
 
-    frac, total = 0.0, 0
-    i = 0
-    while i < window:
-        if frac < 1.0:
-            total += 1
-            frac += (i * speed) / window + 1.0
-        frac -= 1.0
-        i += 1
+    # Each phase is chosen once per block, from the position at the block's end.
+    down = min(n, max(math.ceil(min(dur, preroll) / block) - 1, 0) * block)
+    silent = min(n, max(preroll // block * block, down))
+    up = min(n, int((preroll + window) // block) * block)
 
-    rec_l = rec_r = None
-    base = 0
-    frac, phase, written = 0.0, 0, 0
+    down_index = np.minimum(_tape_index(down, 0, dur, speed), n - 1)
+    down_env = 1.0 - np.arange(down) / dur
+    floor = float(down_env[-1]) if down else 0.0
 
-    for i0, i1 in blocks(n, block):
-        pos = i1
-        if pos <= preroll:
-            continue
-        if pos > preroll + window:
-            outL[i0:i1] = (1.0 - m) * L[i0:i1]
-            outR[i0:i1] = (1.0 - m) * R[i0:i1]
-            continue
+    steps, phase = 0, 0.0
+    for i in range(math.ceil(window)):
+        if phase < 1.0:
+            steps += 1
+            phase += i * speed / window + 1.0
+        phase -= 1.0
+    up_index = np.empty(max(up - silent, 0), np.int64)
+    position = 0
+    for i in range(up_index.size):
+        if i and i % block == 0:
+            phase = 0.0
+        if phase < 1.0:
+            position += 1
+            phase = max((window - i) * speed / window + 1.0 + phase, 1.0)
+        phase -= 1.0
+        up_index[i] = int(window) - steps + position
+    up_env = np.minimum(np.arange(up_index.size) / window * (1.0 - floor) + floor, 1.0)
 
-        if rec_l is None:
-            cap = int(window) + 1
-            if lookahead is not None:
-                fl, fr, off = lookahead
-                a = off + i0
-                rec_l = fl[a:a + cap].copy()
-                rec_r = fr[a:a + cap].copy()
-            else:
-                rec_l = L[i0:i0 + cap].copy()
-                rec_r = R[i0:i0 + cap].copy()
-            base = int(window) - total
-
-        for i in range(i0, i1):
-            env = (written / window) * (1.0 - floor) + floor
-            if env > 1.0:
-                env = 1.0
-            if frac < 1.0:
-                phase += 1
-                frac += (window - written) * speed / window + 1.0
-                if frac <= 1.0:
-                    frac = 1.0
-            frac -= 1.0
-            s = base + phase
-            if s < 0:
-                s = 0
-            elif s >= rec_l.size:
-                s = rec_l.size - 1
-            outL[i] = (1.0 - m) * L[i] + m * env * rec_l[s]
-            outR[i] = (1.0 - m) * R[i] + m * env * rec_r[s]
-            written += 1
-
-    return outL, outR
-
-
-def fx_tapestop_ex_3phase(L, R, mix, speed, dur_sec, preroll_sec, window_sec,
-                          block=1024, lookahead=None):
-    m = mixof(mix)
-    dry = 1.0 - m
-    speed = clampf(float(speed), 1.0, 10.0)
-    attack_n = max(1, int(clampf(float(dur_sec), 0.1, 2.0) * SR))
-    hold_n = max(0, int(max(float(preroll_sec), 0.0) * SR))
-    release_n = max(1, int(clampf(float(window_sec), 0.1, 2.0) * SR))
-
-    n = L.size
-    outL, outR = L.copy(), R.copy()
-    if n <= 0:
-        return outL, outR
-
-    ae = min(min(attack_n, hold_n), n)
-    if ae > 0:
-        cacheL, cacheR = L[:ae].copy(), R[:ae].copy()
-        idxs = np.empty(ae, dtype=np.int64)
-        read_index, phase = 0, 0.0
-        for i in range(ae):
-            if phase < 1.0:
-                ri = read_index
-                read_index += 1
-                phase += 1.0 + ri * speed / attack_n
-            idxs[i] = min(read_index - 1, ae - 1)
-            phase -= 1.0
-        gains = 1.0 - np.arange(ae, dtype=np.float64) / attack_n
-        idxs = np.clip(idxs, 0, ae - 1)
-        outL[:ae] = cacheL[idxs] * (m * gains) + L[:ae] * dry
-        outR[:ae] = cacheR[idxs] * (m * gains) + R[:ae] * dry
-
-    he = min(hold_n, n)
-    if he > ae:
-        outL[ae:he] = L[ae:he] * dry
-        outR[ae:he] = R[ae:he] * dry
-
-    rs = max(hold_n, he)
-    re_ = min(hold_n + release_n, n)
-    if re_ > rs:
-        if lookahead is not None:
-            fullL, fullR, off = lookahead
-            a = off + rs
-            relL, relR = np.zeros(release_n), np.zeros(release_n)
-            avail = min(release_n, fullL.size - a)
-            if avail > 0:
-                relL[:avail], relR[:avail] = fullL[a:a + avail], fullR[a:a + avail]
-        else:
-            relL, relR = np.zeros(release_n), np.zeros(release_n)
-            avail = min(release_n, n - rs)
-            if avail > 0:
-                relL[:avail], relR[:avail] = L[rs:rs + avail], R[rs:rs + avail]
-
-        step_count, ph = 0, 0.0
-        for s in range(release_n):
-            if ph < 1.0:
-                step_count += 1
-                ph += 1.0 + s * speed / release_n
-            ph -= 1.0
-
-        attack_gain_end = (1.0 - ae / attack_n) if attack_n else 1.0
-        m_rel = re_ - rs
-        idxs2 = np.empty(m_rel, dtype=np.int64)
-        read_index2, phase2 = 0, 0.0
-        for i in range(m_rel):
-            if phase2 < 1.0:
-                read_index2 += 1
-                phase2 = max(phase2 + 1.0 + (release_n - i) * speed / release_n, 1.0)
-            ridx = read_index2 + release_n - step_count
-            idxs2[i] = max(0, min(ridx, release_n - 1))
-            phase2 -= 1.0
-        elapsed = np.arange(m_rel, dtype=np.float64)
-        rel_gain = np.minimum(attack_gain_end + (elapsed / release_n) * (1.0 - attack_gain_end), 1.0)
-        outL[rs:re_] = relL[idxs2] * (m * rel_gain) + L[rs:re_] * dry
-        outR[rs:re_] = relR[idxs2] * (m * rel_gain) + R[rs:re_] * dry
-
-    if re_ < n:
-        outL[re_:] = L[re_:]
-        outR[re_:] = R[re_:]
-
-    return outL.astype(np.float32), outR.astype(np.float32)
+    out = []
+    for x, full in ((L, full_left), (R, full_right)):
+        y = x.astype(np.float64)
+        y[:max(silent, up)] *= 1.0 - m
+        y[:down] += m * down_env * x[down_index]
+        y[silent:silent + up_index.size] += m * up_env * full[np.clip(at + silent + up_index, 0, full.size - 1)]
+        out.append(y.astype(np.float32))
+    return tuple(out)
 
 
 def fx_sidechain(L, R, mix, period_sec, attack, hold, release, block=64):
+    # period_sec may hold one value per block.
     m = mixof(mix)
-    period = max(float(period_sec), 0.1)
+    n = L.size
     a_pct = int(clampf(int(attack), 0, 100))
     h_pct = int(clampf(int(hold), 0, 100))
     r_pct = int(clampf(int(release), 0, 100))
 
-    N = int(period * SR)
-    A = max(int(a_pct * 0.002 * N), 1)
-    H = int(h_pct * 0.003 * N)
-    Rl = max(int(r_pct * 0.005 * N), 1)
+    periods = (np.maximum(per_block(period_sec, -(-n // block)), 0.1) * SR).astype(np.int64)
+    t = cycle_clock(periods, block, n, restart=True)
+    N = np.repeat(periods, block)[:n]
+    A = np.maximum((a_pct * 0.002 * N).astype(np.int64), 1)
+    H = (h_pct * 0.003 * N).astype(np.int64)
+    Rl = np.maximum((r_pct * 0.005 * N).astype(np.int64), 1)
 
-    t = np.arange(L.size) % N
-    g = np.ones(L.size, dtype=np.float32)
-    g = np.where(t < A, 1.0 - t / float(A), g)
+    g = np.ones(n, dtype=np.float32)
+    g = np.where(t < A, 1.0 - t / A, g)
     g = np.where((t >= A) & (t < A + H), 0.0, g)
     seg3 = (t >= A + H) & (t < A + H + Rl)
-    g = np.where(seg3, ((t - H) - A) / float(Rl), g)
+    g = np.where(seg3, ((t - H) - A) / Rl, g)
 
     outL = (1.0 - m) * L + m * L * g
     outR = (1.0 - m) * R + m * R * g
     return outL.astype(np.float32), outR.astype(np.float32)
 
 
-def flanger_wrap(rate):
-    return 22050.0 / (max(float(rate), 0.0) * 0.5)
+FLANGER_HISTORY = 1328      # samples of earlier audio the engine reads
+FLANGER_STAGE_LAG = 265.6   # each extra stage runs this many samples behind the last
 
 
-def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64, counter=0, history=0):
-    # counter is the LFO position at the effect's first sample; the first `history` samples precede it.
-    m = mixof(mix)
-    d = clampf(float(delay_ms), 0.1, 3.0) * 44.1
-    rate = max(float(rate), 0.0) * 0.5
-    depth_pct = int(clampf(int(depth_pct), 0, 100))
-    st = clampf(float(stages), 0.0, 4.0)
-    depth = depth_pct * 0.01 * d
-    if rate <= 0.0:
-        return L.copy(), R.copy()
-
-    top = int(math.ceil(st))
-    wrap = 22050.0 / rate
-    quarter = 11025.0 / rate
-    lfo = (counter - history + np.arange(L.size)) % wrap
-    in_block = (np.arange(L.size) - history) % block
-
+def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64, counter=0, lookahead=None, end=None):
+    # mix, delay_ms, rate and depth_pct may hold one value per block. counter is the LFO's position, which the
+    # engine never resets; end, if given, is a list that receives its position afterwards.
     n = L.size
-    curL, curR = L.astype(np.float64), R.astype(np.float64)
-    idx = np.arange(n)
+    count = -(-n // block)
+    m = np.clip(per_block(mix, count), 0.0, 100.0)[:, None] * 0.01
+    d = np.clip(per_block(delay_ms, count), 0.1, 3.0)[:, None] * 44.1
+    rates = np.maximum(per_block(rate, count), 0.0) * 0.5
+    depth = np.clip(np.trunc(per_block(depth_pct, count)), 0.0, 100.0)[:, None] * 0.01 * d
+    stages = clampf(float(stages), 0.0, 4.0)
+    top = int(math.ceil(stages))
 
+    starts = np.empty(count, np.int64)
+    for b in range(count):
+        starts[b] = counter
+        counter += block
+        if rates[b] > 0.0 and counter > 22050.0 / rates[b]:
+            counter -= int(22050.0 / rates[b])
+    if end is not None:
+        end.append(counter)
+
+    full_left, full_right, at = lookahead or (L, R, 0)
+    window = (at - FLANGER_HISTORY + np.arange(count)[:, None] * block
+              + np.arange(FLANGER_HISTORY + block)[None, :])
+    inside = (window >= 0) & (window < full_left.size)
+    cur = [np.where(inside, full[np.clip(window, 0, full.size - 1)], 0.0).astype(np.float64)
+           for full in (full_left, full_right)]
+    cur[1][cur[0] == 0.0] = 0.0
+
+    r = rates[:, None]
+    moving = r > 0.0
+    safe = np.where(moving, r, 1.0)
+    row = np.arange(count)[:, None]
     for p in range(top, -1, -1):
-        sL = np.sin(lfo * rate * TWO_PI_OVER_SR)
-        c2 = (lfo + quarter) % wrap
-        sR = np.sin(c2 * rate * TWO_PI_OVER_SR)
-
-        posL = idx - (sL * depth + d)
-        posR = idx - (sR * depth + d)
-
-        def tap(buf, pos):
-            i0 = np.floor(pos).astype(np.int64)
-            fr = pos - i0
-            if p == 0:
-                # The engine truncates toward zero, so a tap from before the block lands one sample late.
-                i0 += (in_block < idx - pos) & (fr > 0.0)
-            i0 = np.clip(i0, 0, n - 2)
-            return buf[i0] * (1.0 - fr) + buf[i0 + 1] * fr
-
-        wL, wR = tap(curL, posL), tap(curR, posR)
-
-        if p == top:
-            a = m - (1.0 - m) * (top - st)
-            b = (top - st) * m + (1.0 - m)
-            curL = a * wL + b * curL
-            curR = a * wR + b * curR
-        else:
-            curL = m * wL + (1.0 - m) * curL
-            curR = m * wR + (1.0 - m) * curR
-
-        if st >= 1.0 and p == 0:
-            curL *= 1.5
-            curR *= 1.5
-
-    return curL.astype(np.float32), curR.astype(np.float32)
+        offset = int(-p * FLANGER_STAGE_LAG)
+        base = FLANGER_HISTORY + offset
+        j = np.arange(block - offset)[None, :]
+        clock_left = np.trunc(starts[:, None] - p * FLANGER_STAGE_LAG) + j
+        clock_right = np.trunc(11025.0 / safe + clock_left)
+        clock_right -= np.where(clock_right > 22050.0 / safe, np.trunc(22050.0 / safe), 0.0)
+        for ch, clock in enumerate((clock_left, clock_right)):
+            sweep = np.where(moving, np.sin(clock * r * TWO_PI_OVER_SR), 0.0)
+            pos = j - (sweep * depth + d)
+            whole = np.trunc(pos).astype(np.int64)
+            frac = pos - whole
+            frac += frac < 0.0
+            tap = np.clip(whole + base, 0, cur[ch].shape[1] - 2)
+            wet = frac * cur[ch][row, tap + 1] + (1.0 - frac) * cur[ch][row, tap]
+            if p == top:
+                short = top - stages
+                mixed = (m - (1.0 - m) * short) * wet + (short * m + (1.0 - m)) * cur[ch][:, base:]
+            else:
+                mixed = m * wet + (1.0 - m) * cur[ch][:, base:]
+            if stages >= 1.0 and p == 0:
+                mixed *= 1.5
+            cur[ch][:, base:] = mixed
+    return tuple(c[:, FLANGER_HISTORY:].reshape(-1)[:n].astype(np.float32) for c in cur)
 
 
 def fx_wobble(L, R, mix, filter_type, wave_type, freq_a, freq_b,
-              period_sec, q, block=64, state=None):
+              period_sec, q, block=64):
+    # period_sec may hold one value per block.
     lo = min(float(freq_a), float(freq_b))
     hi = max(float(freq_a), float(freq_b))
-    period = max(float(period_sec), 0.1) * SR
+    periods = np.maximum(per_block(period_sec, -(-L.size // block)), 0.1) * SR
     Q = max(float(q), 0.1)
     ratio = hi / max(lo, 1e-9)
     kind = {0: "lpf", 1: "hpf", 2: "bpf"}[int(filter_type)]
     wt = int(wave_type)
-    start = float(state.get("counter", 0.0)) if state is not None else 0.0
+    counters = [0]
+    for period in periods:
+        after = counters[-1] + block
+        counters.append(after - int(period) if after >= period else after)
 
     def freq_for(bi):
-        counter = (start + bi * block) % period
+        counter, period = counters[bi], periods[bi]
         ph = counter / period
         if wt == 0:
             return lo + ph * (hi - lo)
@@ -691,11 +616,7 @@ def fx_wobble(L, R, mix, filter_type, wave_type, freq_a, freq_b,
             return hi if counter >= period * 0.5 else lo
         return lo
 
-    out = filter_blocked(L, R, kind, mix, freq_for, Q, block)
-    if state is not None:
-        nblocks = (L.size + block - 1) // block
-        state["counter"] = (start + nblocks * block) % period
-    return out
+    return filter_blocked(L, R, kind, mix, freq_for, Q, block)
 
 
 PS_CORRLEN = 441
@@ -749,218 +670,338 @@ def _ps_sinc_into(acc, cursor, grain, count, ratio):
         acc[cursor:end] += contrib.sum(1)[:take].astype(np.float32)
 
 
-def fx_pitchshift(L, R, mix, amount, block=512, legacy_cursor=False):
+def _ps_window(full_left, full_right, at):
+    window = np.zeros((2, PS_BUFLEN), np.float64)
+    for row, full in zip(window, (full_left, full_right)):
+        part = full[at:at + PS_BUFLEN]
+        row[:part.size] = part
+    window[1][window[0] == 0.0] = 0.0
+    return window
+
+
+def fx_pitchshift(L, R, mix, amount, block=512, lookahead=None, restarts=()):
+    # amount may hold one value per block. restarts lists blocks where the output buffer is cleared.
     m = mixof(mix)
-    ratio = ps_ratio(amount)
     n = L.size
-    outL, outR = np.empty(n, np.float32), np.empty(n, np.float32)
-
-    if ratio == 1.0:
-        return L.astype(np.float32), R.astype(np.float32)
-
-    accL = np.zeros(PS_BUFLEN, np.float64)
-    accR = np.zeros(PS_BUFLEN, np.float64)
+    full_left, full_right, at = lookahead or (L, R, 0)
+    out = np.empty((2, n), np.float32)
+    acc = np.zeros((2, PS_BUFLEN + PS_LAG_MAX), np.float64)
+    grain = np.zeros((2, 2 * PS_BUFLEN), np.float64)
     have = 0
-    in_cur = 0
-    hop_total = 0
 
-    for i0, i1 in blocks(n, block):
-        want = i1 - i0
-        guard = 0
-        while have < want:
-            guard += 1
-            if guard > 64 or in_cur >= n:
-                have = want
+    for bi, (i0, i1) in enumerate(blocks(n, block)):
+        if bi in restarts:
+            acc[:], grain[:], have = 0.0, 0.0, 0
+        ratio = ps_ratio(per_block(amount, -(-n // block))[bi])
+        # The input restarts at the block itself, whatever is still waiting in the output buffer.
+        source, read, write = at + i0, 0, 0
+        while have < block:
+            window = _ps_window(full_left, full_right, source)
+            if ratio == 1.0:
+                acc[:, have:block] = window[:, :block - have]
+                have = block
                 break
-            win_l = L[in_cur:in_cur + PS_BUFLEN].astype(np.float64)
-            win_r = R[in_cur:in_cur + PS_BUFLEN].astype(np.float64)
-            if win_l.size < PS_BUFLEN:
-                win_l = np.pad(win_l, (0, PS_BUFLEN - win_l.size))
-                win_r = np.pad(win_r, (0, PS_BUFLEN - win_r.size))
-            zero = win_l == 0.0
-            win_r = np.where(zero, 0.0, win_r)
-
-            lag = _ps_best_lag(win_l)
+            lag = _ps_best_lag(window[0])
+            fade = np.arange(lag) / float(lag)
+            first, second = window[:, read:read + lag], window[:, read + lag:read + 2 * lag]
             if ratio > 1.0:
+                # Repeat one period, then speed up.
                 hop = int(lag / (ratio - 1.0) + 0.5)
-                count = hop
+                stop = min(hop, PS_BUFLEN - read)
+                grain[:, write:write + lag] = first
+                grain[:, write + lag:write + 2 * lag] = (1.0 - fade) * second + fade * first
+                if stop > lag:
+                    grain[:, write + 2 * lag:write + lag + stop] = window[:, read + lag:read + stop]
+                count, read, write = hop, read + hop, write + hop + lag
             else:
+                # Drop one period, then slow down.
                 hop = int(lag / (1.0 / ratio - 1.0) + 0.5)
-                count = hop + lag
-            hop = max(hop, 1)
+                stop = min(hop, PS_BUFLEN - read - lag)
+                grain[:, write:write + lag] = (1.0 - fade) * first + fade * second
+                if stop > lag:
+                    grain[:, write + lag:write + stop] = window[:, read + 2 * lag:read + lag + stop]
+                count, read, write = hop + lag, read + hop + lag, write + hop
+            # Every pass resamples from the start of the grain buffer.
+            for channel in (0, 1):
+                _ps_sinc_into(acc[channel], have, grain[channel], count, ratio)
+            have += count
+            source += read
 
-            span = max(hop, lag)
-            gl = np.zeros(span + PS_LAG_MAX, np.float64)
-            gr = np.zeros(span + PS_LAG_MAX, np.float64)
-            j = np.arange(lag)
-            wdn = (lag - j) / float(lag)
-            wup = j / float(lag)
-            gl[:lag] = wdn * win_l[:lag] + wup * win_l[lag:2 * lag]
-            gr[:lag] = wdn * win_r[:lag] + wup * win_r[lag:2 * lag]
-            if span > lag:
-                tail = min(span - lag, PS_BUFLEN - 2 * lag)
-                if tail > 0:
-                    gl[lag:lag + tail] = win_l[lag:lag + tail]
-                    gr[lag:lag + tail] = win_r[lag:lag + tail]
-
-            _ps_sinc_into(accL, have, gl, count, ratio)
-            _ps_sinc_into(accR, have, gr, count, ratio)
-
-            have = min(have + count, PS_BUFLEN)
-            hop_total += hop
-            in_cur += hop_total if legacy_cursor else hop
-
-        take = min(want, have)
-        outL[i0:i0 + take] = (1.0 - m) * L[i0:i0 + take] + m * accL[:take]
-        outR[i0:i0 + take] = (1.0 - m) * R[i0:i0 + take] + m * accR[:take]
-        if take < want:
-            outL[i0 + take:i1] = L[i0 + take:i1]
-            outR[i0 + take:i1] = R[i0 + take:i1]
-
-        have = max(have - want, 0)
-        accL[:have] = accL[want:want + have]
-        accR[:have] = accR[want:want + have]
-        accL[have:] = 0.0
-        accR[have:] = 0.0
-
-    return outL, outR
+        for channel, dry in enumerate((L, R)):
+            out[channel, i0:i1] = (1.0 - m) * dry[i0:i1] + m * acc[channel, :i1 - i0]
+        have -= block
+        acc[:, :-block] = acc[:, block:].copy()
+        acc[:, -block:] = 0.0
+    return out[0], out[1]
 
 
-PV_FRAME = 2048         # 0x180784910: 1 << (log2(44100) - 4)
-PV_HOP = PV_FRAME >> 2  # 0x180784910: frame >> 2, i.e. 4x overlap
+def fx_excerpt(L, R, piece, wet, dry, flags, pan, freq, q):
+    # Mixes piece, taken from elsewhere in the song, over L and R. The sum wraps at 16 bits.
+    flags = int(flags)
+    kind = {1: "lpf", 2: "hpf"}.get(flags // 1000 % 10)
+    if kind:
+        piece = [np.trunc(np.clip(x, -32768.0, 32767.0))
+                 for x in filter_blocked(*piece, kind, 100.0, lambda b: freq, q, max(L.size, 1))]
+    if flags // 100 % 10 == 1:
+        wet, dry = clampf(wet, 0.0, 200.0), clampf(dry, 0.0, 200.0)
+    else:
+        wet, dry = clampf(wet, 0.0, 100.0), clampf(100.0 - wet, 0.0, 100.0)
+    p = clampf(pan, 0.0, 1.0)
+    if p <= 0.5:
+        ll, rl, lr, rr = p + 0.5, 0.5 - p, 0.0, 2.0 * p
+    else:
+        ll, rl, lr, rr = 2.0 - 2.0 * p, 0.0, p - 0.5, 1.5 - p
+    left, right = piece
+    mixed = (wet * 0.01 * (ll * left + rl * right) + dry * 0.01 * L,
+             wet * 0.01 * (lr * left + rr * right) + dry * 0.01 * R)
+    return tuple(((np.trunc(x) + 32768.0) % 65536.0 - 32768.0).astype(np.float32) for x in mixed)
 
 
-def _pv_window():
-    return np.hanning(PV_FRAME + 1)[:PV_FRAME].astype(np.float64)
+# Pitch & Speed's phase vocoder. Phases are 32-bit fractions of a turn, frequencies the same per sample.
+VOC_FRAME = 2048
+VOC_HOP = VOC_FRAME // 4
+VOC_BINS = VOC_FRAME // 2
+VOC_BIN_FREQ = 2 ** 32 // VOC_FRAME
+VOC_TURN = 2.0 ** 32 / (2.0 * math.pi)
+VOC_SPLIT = int(0.55 * VOC_BIN_FREQ)        # neighbours further apart than this are separate tones
+VOC_ESTIMATED_BINS = 100                    # peaks above this bin sit at the bin's own frequency
+VOC_INTERPOLATED_BINS = VOC_FRAME * 10000 // SR
+VOC_RESET_BINS = VOC_FRAME * 8000 // SR
+VOC_ATTACK = int(math.exp(-VOC_HOP / (SR * 0.025)) * 65536.0 + 0.5)
+VOC_LAG_COUNT = int(VOC_HOP // 2 / 2.5)
+VOC_LAGS = np.array([int((VOC_HOP // 2 - VOC_LAG_COUNT) * (i / VOC_LAG_COUNT) ** 3 + i + 0.5)
+                     for i in range(VOC_LAG_COUNT + 1)], np.int64)
+VOC_SIN = np.round(255.0 * np.abs(np.sin(np.arange(1024) * np.pi / 1024.0))).astype(np.int64)
+VOC_SIN2 = np.round(255.0 * np.sin(np.arange(1024) * np.pi / 1024.0) ** 2).astype(np.int64)
 
 
-def _pv_render(x, hop_a, n_out, track=None):
-    # track(i) gives frame i's analysis position when it isn't i * hop_a.
-    if n_out <= 0:
-        return np.zeros(0, np.float64)
-    win = _pv_window()
-    nbins = PV_FRAME // 2 + 1
-    omega = 2.0 * np.pi * np.arange(nbins) / PV_FRAME
-
-    pad = PV_FRAME // 2
-    src = np.concatenate([np.zeros(pad), np.asarray(x, dtype=np.float64)])
-    nframes = int(np.ceil((n_out + pad) / float(PV_HOP))) + 1
-    at = track(np.arange(nframes)) if track else np.arange(nframes) * hop_a
-    need = max(int(np.ceil(at[-1] + hop_a)), pad + PV_HOP) + PV_FRAME
-    if src.size < need:
-        src = np.concatenate([src, np.zeros(need - src.size)])
-
-    def analyse(a):
-        spec = np.fft.rfft(src[a:a + PV_FRAME] * win)
-        return np.abs(spec), np.angle(spec)
-
-    def deviate(ang, prev, hop):
-        d = ang - prev - omega * hop
-        d -= 2.0 * np.pi * np.round(d / (2.0 * np.pi))
-        return omega + d / hop
-
-    def lock(syn, mag, ang):
-        p = np.flatnonzero((mag[1:-1] > mag[:-2]) & (mag[1:-1] >= mag[2:])) + 1
-        if p.size == 0:
-            return syn
-        edges = np.concatenate([[0], (p[:-1] + p[1:] + 1) // 2, [mag.size]])
-        owner = np.repeat(p, np.diff(edges))
-        return syn[owner] + (ang - ang[owner])
-
-    acc = np.zeros(nframes * PV_HOP + PV_FRAME)
-    norm = np.zeros_like(acc)
-    frozen = None
-    if hop_a <= 0.0:
-        mag0, ang0 = analyse(pad)
-        frozen = (mag0, deviate(analyse(pad + PV_HOP)[1], ang0, PV_HOP), ang0)
-
-    prev = np.zeros(nbins)
-    phase = None
-    for i in range(nframes):
-        if frozen is not None:
-            mag, freq, ang = frozen
-            phase = ang.copy() if phase is None else lock(phase + freq * PV_HOP, mag, ang)
-        else:
-            mag, ang = analyse(int(at[i]))
-            if phase is None:
-                phase = ang.copy()
-            else:
-                phase = lock(phase + deviate(ang, prev, at[i] - at[i - 1]) * PV_HOP, mag, ang)
-            prev = ang
-        o = i * PV_HOP
-        acc[o:o + PV_FRAME] += np.fft.irfft(mag * np.exp(1j * phase)) * win
-        norm[o:o + PV_FRAME] += win * win
-
-    out = acc[pad:pad + n_out] / np.maximum(norm[pad:pad + n_out], 1e-9)
-    if out.size < n_out:
-        out = np.concatenate([out, np.zeros(n_out - out.size)])
-    return out
+def _wrap32(x):
+    return ((x + 2 ** 31) & 0xFFFFFFFF) - 2 ** 31
 
 
-def _pv_channel(x, ratio, speed, n_out):
-    if ratio == 1.0:
-        return _pv_render(x, PV_HOP * speed, n_out)
-    m = int(np.ceil(n_out * ratio)) + 2
-    mid = _pv_render(x, PV_HOP * speed / ratio, m)
-    pos = np.arange(n_out) * ratio
-    return np.interp(pos, np.arange(mid.size), mid)
+def _voc_weight(table, phase):
+    return table[(phase & 0xFFFFFFFF) >> 22]
 
 
-def _pv_glide_channel(x, ratio, n_out):
-    # As _pv_channel at speed 1, with one pitch ratio per output sample.
-    pos = np.concatenate(([0.0], np.cumsum(ratio[:-1])))
-    end = int(np.ceil(pos[-1])) + 2
-
-    def track(frames):
-        at = frames * float(PV_HOP)
-        return np.interp(at, pos, np.arange(n_out)) + np.maximum(at - pos[-1], 0.0) / ratio[-1]
-
-    mid = _pv_render(x, PV_HOP / float(np.min(ratio)), end, track)
-    return np.interp(pos, np.arange(mid.size), mid)
-
-
-def pitch_speed_wet(m):
-    return m * m
+def _voc_windows():
+    # Each frame supplies the hop around its centre, crossfaded into the next over about 2 ms.
+    analysis = np.sin(np.arange(VOC_FRAME) * np.pi / VOC_FRAME)
+    t = np.arange(VOC_HOP)
+    fade = min(VOC_HOP * 0.5, SR / 459.0)
+    x = np.clip((t + 0.5 - (VOC_HOP - fade) * 0.5) / fade, 0.0, 1.0)
+    rise = 0.5 - 0.5 * np.cos(x * np.pi)
+    fall = 1.0 - rise
+    weight = analysis[VOC_BINS + t] * fall + analysis[VOC_BINS - VOC_HOP + t] * rise
+    return analysis, rise / weight, fall / weight
 
 
-def fx_pitch_glide(L, R, mix, semitones, lookahead):
-    # fx_pitch_speed at speed 1 with one semitone value per sample.
-    n = L.size
-    m = pitch_speed_wet(mixof(mix))
-    ratio = np.exp2(np.asarray(semitones, np.float64) / 12.0)
-    full_left, full_right, at = lookahead
-    need = n + PV_FRAME * 2
-    return tuple(((1.0 - m) * dry + m * _pv_glide_channel(full[at:at + need], ratio, n)).astype(np.float32)
-                 for dry, full in ((L, full_left), (R, full_right)))
+VOC_WINDOW, VOC_RISE, VOC_FALL = _voc_windows()
+
+
+def _voc_regions(mag):
+    # The peak each bin belongs to. A peak owns the bins beside it, every other bin stands alone.
+    region = np.arange(mag.size)
+    peaks = np.flatnonzero((mag[2:-1] > mag[1:-2]) & (mag[2:-1] > mag[3:])) + 2
+    region[peaks + 1] = peaks
+    taken = peaks[(region[peaks - 1] == peaks - 1) | (mag[peaks - 2] < mag[peaks])]
+    region[taken - 1] = taken
+    return region
+
+
+class _Vocoder:
+    def __init__(self):
+        self.phase = np.zeros((2, VOC_BINS), np.int64)      # how far the output's phase runs ahead of the input's
+        self.freq = np.zeros((2, VOC_BINS), np.int64)
+        self.mag = np.zeros((2, VOC_BINS), np.int64)
+        self.region = np.tile(np.arange(VOC_BINS), (2, 1))
+        self.spectrum = np.zeros((2, VOC_BINS), np.complex128)
+        self.tail = np.zeros((2, VOC_HOP))
+
+    def _estimate(self, channel, bins, previous, hop_in):
+        # A peak's frequency from its neighbours' levels, refined at the bottom by the phase it advanced.
+        mag, spectrum = self.mag[channel], self.spectrum[channel]
+        skew = np.arctan2(mag[bins + 1] - mag[bins - 1], mag[bins])
+        freq = (np.trunc(skew * VOC_TURN).astype(np.int64) >> 9) + bins * VOC_BIN_FREQ
+        if hop_in:
+            low = bins < 4 * VOC_BINS // VOC_HOP
+            advance = np.angle(spectrum[bins] * np.conj(previous[bins])) * VOC_TURN
+            excess = _wrap32(freq * hop_in - np.trunc(advance).astype(np.int64))
+            refined = freq - np.trunc(excess / hop_in).astype(np.int64)
+            freq = np.where(low, np.maximum(refined, 0), freq)
+        return freq
+
+    def _split_low_regions(self, region, freq, estimates):
+        # Tones closer than a region's width, down where a bin spans several notes.
+        start, peak = 0, int(region[0])
+        while peak < 12:
+            stop = peak + 1
+            while stop < VOC_BINS and region[stop] == peak:
+                stop += 1
+            if start < peak and freq[peak] - estimates[peak - 1] > VOC_SPLIT:
+                region[start:peak] = peak - 1
+            if peak + 1 < stop and estimates[peak + 1] - freq[peak] > VOC_SPLIT:
+                region[peak + 1:stop] = peak + 1
+            start = stop
+            peak = int(region[stop])
+
+    def _advance(self, amount):
+        for phase, freq, region in zip(self.phase, self.freq, self.region):
+            step = freq[region]
+            split = VOC_BINS // 10
+            phase[:split] += step[:split] * amount >> 17
+            phase[split:] += (step[split:] >> 17) * amount
+            phase[:] = _wrap32(phase)
+
+    def _best_lag(self, count):
+        # The time shift that best lines the loudest peaks up with the input, so attacks stay sharp.
+        if count < 1:
+            return 0
+        lags = np.concatenate((-VOC_LAGS[count - 1:0:-1], VOC_LAGS[:count]))
+        cost, total = np.zeros(lags.size, np.int64), 0
+        for phase, freq, mag, region in zip(self.phase, self.freq, self.mag, self.region):
+            peaks = np.unique(region)
+            loud = peaks[mag[peaks] > mag.max() // 10][:8]
+            shifted = phase[loud][:, None] + freq[loud][:, None] * lags[None, :]
+            cost += (_voc_weight(VOC_SIN, shifted) * mag[loud][:, None]).sum(0)
+            total += int(mag[loud].sum())
+        steps = np.abs(np.arange(1 - count, count))
+        cost += _voc_weight(VOC_SIN, -steps * (2 ** 31 // count)) * (total // 3)
+        # Ties go to the shorter shift.
+        return int(lags[min(range(lags.size), key=lambda i: (cost[i], steps[i], -i))])
+
+    def _align(self, ratio, hop_in, previous_mag, previous_region):
+        # Snaps a peak back to the input's phase on an attack or when it is close, and lets it run otherwise.
+        stretch = hop_in * ratio / VOC_HOP
+        octaves = abs(math.log2(stretch)) if stretch > 0.0 else 0.0
+        lag = self._best_lag(min(int(octaves * VOC_LAG_COUNT * 10 + 0.5), VOC_LAG_COUNT) if hop_in else 0)
+        semitones = octaves * 12.0
+        slack = semitones * 0.85 / 0.2 + 0.15 if stretch > 0.0 and semitones < 0.2 else 1.0
+        slack *= VOC_HOP * 0.01 * VOC_HOP / max(hop_in, VOC_HOP) * (2.0 * math.pi / VOC_FRAME)
+        limit = min(int(math.pi / slack), VOC_RESET_BINS)
+        for ch, (phase, freq, mag, region) in enumerate(zip(self.phase, self.freq, self.mag, self.region)):
+            peaks, owner = np.unique(region, return_inverse=True)
+            aligned = _wrap32(freq[peaks] * -lag)
+            chosen = aligned.copy()
+            low = peaks < limit
+            p, f, now, base = peaks[low], freq[peaks[low]], phase[peaks[low]], aligned[low]
+            level = mag[p]
+            before = previous_mag[ch][previous_region[ch][p]]
+            shared = np.minimum(level, before)
+            sustained = (level < before) | (level * VOC_ATTACK < before * 65536)
+            tolerance = _voc_weight(VOC_SIN2, np.maximum(p * int(slack * VOC_TURN), 0x28F5C28)) * level
+            off = _wrap32(base - now)
+            keep = sustained & (tolerance < _voc_weight(VOC_SIN2, off) * shared)
+            # At the very bottom, half a hop earlier or later will also do.
+            swing = f * int(hop_in * ratio * 0.5 * 65536.0) >> 16
+            later, earlier = _wrap32(off + swing), _wrap32(off - swing)
+            later = np.where(np.abs(off) <= np.abs(later), off, later)
+            nearest = np.where(np.abs(later) <= np.abs(earlier), later, earlier)
+            rescued = ((f < 8 * VOC_BIN_FREQ) & (nearest != off)
+                       & (_voc_weight(VOC_SIN2, nearest) * shared <= tolerance))
+            chosen[low] = np.where(keep, np.where(rescued, now + nearest, now), base)
+            phase[:] = _wrap32(chosen[owner])
+
+    def _lock_stereo(self):
+        self.phase[:, 0] = 0
+        apart = self.phase[1] - self.phase[0]
+        turn = np.exp(1j * apart / VOC_TURN)
+        shared = self.phase[0] + np.trunc(np.angle(self.mag[0] + self.mag[1] * turn) * VOC_TURN).astype(np.int64)
+        self.phase[:] = np.where(apart == 0, self.phase[0], _wrap32(shared))
+
+    def _shifted_spectrum(self, ch, ratio):
+        region = self.region[ch]
+        moved = self.spectrum[ch] * np.exp(1j * self.phase[ch] / VOC_TURN)
+        shift = self.freq[ch][region] * int((ratio - 1.0) * 131072.0 * VOC_BINS) >> 32
+        bins = np.arange(VOC_BINS)
+        above = np.flatnonzero(region > VOC_INTERPOLATED_BINS)
+        split = int(above[0]) if above.size else VOC_BINS
+        out = np.zeros(VOC_BINS + 1, np.complex128)
+        target, part = bins[:split] + (shift[:split] >> 16), (shift[:split] & 0xFFFF) / 65536.0
+        for at, weight in ((target, 1.0 - part), (target + 1, part)):
+            inside = (at >= 0) & (at < VOC_BINS)
+            value = (moved[:split] * weight)[inside]
+            out[:-1] += np.bincount(at[inside], value.real, VOC_BINS) + 1j * np.bincount(at[inside], value.imag, VOC_BINS)
+        at = bins[split:] + (shift[split:] + 0x8000 >> 16)
+        inside = (at >= 0) & (at < VOC_BINS)
+        out[at[inside]] = moved[split:][inside]
+        out[0] = out[0].real
+        return out
+
+    def frame(self, samples, ratio, hop_in, first=False):
+        # samples is the frame around the current position. Returns the hop that ends there.
+        spectrum = np.fft.rfft(np.roll(samples * VOC_WINDOW, -VOC_BINS, axis=1), axis=1)[:, :VOC_BINS]
+        previous, previous_mag, previous_region = self.spectrum, self.mag, self.region
+        amount = 0 if first else int((VOC_HOP * ratio - hop_in) * 65536.0)
+        self._advance(amount)
+        self.spectrum = spectrum
+        self.mag = (np.abs(spectrum) * (65536.0 / VOC_BINS)).astype(np.int64)
+        self.region = np.stack([_voc_regions(mag) for mag in self.mag])
+        for ch in (0, 1):
+            region, freq = self.region[ch], self.freq[ch]
+            peaks = np.unique(region)
+            freq[peaks] = peaks * VOC_BIN_FREQ
+            low = peaks[(peaks > 0) & (peaks <= VOC_ESTIMATED_BINS)]
+            freq[low] = self._estimate(ch, low, previous[ch], hop_in)
+            estimates = np.zeros(14, np.int64)
+            estimates[1:] = self._estimate(ch, np.arange(1, 14), previous[ch], hop_in)
+            self._split_low_regions(region, freq, estimates)
+        self._advance(amount)
+        if not first:
+            self._align(ratio, hop_in, previous_mag, previous_region)
+            self._lock_stereo()
+        out = np.fft.irfft(np.stack([self._shifted_spectrum(ch, ratio) for ch in (0, 1)]), axis=1)
+        block = out[:, -VOC_HOP:] * VOC_RISE + self.tail
+        self.tail = out[:, :VOC_HOP] * VOC_FALL
+        return block
+
+
+def _vocode(full_left, full_right, at, n, ratios, speeds):
+    # n samples starting at `at`, with a pitch ratio and a speed for every hop.
+    count = -(-n // VOC_HOP)
+    ratios, speeds = per_block(ratios, count), per_block(speeds, count)
+    source = [full[at:] / 32768.0 for full in (full_left, full_right)]
+    voc, out, position, owed = _Vocoder(), [], 0, 0
+
+    def around(position):
+        window = np.zeros((2, VOC_FRAME))
+        for row, x in zip(window, source):
+            begin = position - VOC_BINS
+            part = x[max(begin, 0):max(begin + VOC_FRAME, 0)]
+            row[max(-begin, 0):max(-begin, 0) + part.size] = part
+        return window
+
+    voc.frame(around(0), ratios[0], VOC_HOP, first=True)
+    for ratio, speed in zip(ratios, speeds):
+        hop_in = 0
+        if speed > 0.0:
+            step = int(65536.0 / speed + 0.5)
+            hop_in = max(-(-(VOC_HOP * 65536 - owed) // step), 0)
+            owed += hop_in * step - VOC_HOP * 65536
+        position += hop_in
+        out.append(voc.frame(around(position), ratio, hop_in))
+    return np.concatenate(out, axis=1)[:, :n] * 32768.0
 
 
 def fx_pitch_speed(L, R, mix, semitones, speed, block=512, lookahead=None):
+    # mix may hold one value per sample, semitones and speed one per block.
     n = L.size
-    semitones, speed = float(semitones), float(speed)
-    if n <= 0 or (semitones == 0.0 and speed == 1.0):
+    if n == 0:
         return L.astype(np.float32), R.astype(np.float32)
-
-    m = pitch_speed_wet(mixof(mix))
-    ratio = math.pow(2.0, semitones / 12.0)      # 0x18062d92e
-    speed = max(speed, 0.0)
-
-    srcL, srcR = L, R
-    if lookahead is not None:
-        need = int(n * max(speed, 1.0)) + PV_FRAME * 2
-        fl, fr, off = lookahead
-        srcL, srcR = fl[off:off + need], fr[off:off + need]
-
-    wetL = _pv_channel(srcL, ratio, speed, n)
-    wetR = _pv_channel(srcR, ratio, speed, n)
-    if speed == 1.0:
-        refL, refR = L.astype(np.float64), R.astype(np.float64)
+    full_left, full_right, at = lookahead or (L, R, 0)
+    dry = np.stack((L, R))
+    # The engine blends with the dry signal twice, so the wet share is the mix squared.
+    m = np.clip(np.asarray(mix, np.float64) / 100.0, 0.0, 1.0) ** 2
+    normal_speed = np.all(np.equal(speed, 1.0))
+    wet = dry
+    if np.any(m) and (np.any(semitones) or not normal_speed):
+        wet = _vocode(full_left, full_right, at, n, np.exp2(np.asarray(semitones, np.float64) / 12.0), speed)
+    if not normal_speed:
+        dry = _vocode(full_left, full_right, at, n, 1.0, speed)
     else:
-        refL = _pv_channel(srcL, 1.0, speed, n)
-        refR = _pv_channel(srcR, 1.0, speed, n)
-
-    outL = ((1.0 - m) * refL + m * wetL).astype(np.float32)
-    outR = ((1.0 - m) * refR + m * wetR).astype(np.float32)
-    return outL, outR
+        # The dry signal is read from the 4-sample boundary before the start, so it lags by up to 3 samples.
+        index = np.arange(at - at % 4, at - at % 4 + n)
+        dry = np.stack((full_left[index], full_right[index]))
+    return tuple(((1.0 - m) * dry + m * wet).astype(np.float32))
 
 
 EFFECTS = {
