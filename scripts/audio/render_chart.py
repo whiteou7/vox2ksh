@@ -628,11 +628,12 @@ class Render:
         # Lasers with a filter or Bit Crusher; given spans, only the ones that touch them. All read the buffer as it was.
         block = self.args.block
         source = out.copy()
-        for run in tab_runs(self.laser_pieces):
+        pieces = self.laser_pieces if spans is None else [
+            piece for piece in self.laser_pieces
+            if any(piece.start < span.stop and piece.stop >= span.start for span in spans)]
+        for run in tab_runs(pieces):
             start, stop, tab_index = run[0].start, run[-1].stop, run[0].tab_index
             if not 1 <= tab_index < PARAM_SWEEP_EFFECT or tab_index > len(self.tabdefs) or stop - start < block:
-                continue
-            if spans is not None and not any(span.start < stop and span.stop > start for span in spans):
                 continue
             effect = self.tabdefs[tab_index - 1]
             # Bit Crusher skips the run's first block, the filters only use it to settle.
