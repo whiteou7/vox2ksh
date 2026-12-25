@@ -52,7 +52,8 @@ AUDIO_OFF = 2
 
 
 def sample_index(tl, tick):
-    return int(round(tl.seconds_at(tick) * SR))
+    # The game converts milliseconds in 32-bit floats and cuts off the fraction.
+    return int(np.float32(tl.seconds_at(tick) * 1000.0) * np.float32(44.1))
 
 
 def parse_fx_pairs(sec):
