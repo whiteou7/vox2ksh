@@ -703,8 +703,13 @@ class Render:
         # The button pressed last is heard, FX-R if both went down together.
         pressed = np.full((2, self.n), -1, np.int32)
         for lane, spans in enumerate(held):
+            pressed_at = released_at = -1
             for span in spans:
-                pressed[lane, span.start:span.stop] = span.start
+                # Holds that touch count as one press.
+                if span.start != released_at:
+                    pressed_at = span.start
+                pressed[lane, span.start:span.stop] = pressed_at
+                released_at = span.stop
         heard = np.where(pressed.max(0) < 0, 0, np.where(pressed[1] >= pressed[0], 2, 1))
         heard += 3 * self.laser_active
         for index, version in enumerate((*plain, laser, *with_laser), 1):
