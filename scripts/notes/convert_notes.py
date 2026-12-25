@@ -148,12 +148,14 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
     # A chart with one constant BPM states it in the header only.
     multi_bpm = len({bpm for _tick, bpm in bpm_changes}) > 1
     bpm_change_at_tick = dict(bpm_changes if multi_bpm else bpm_changes[1:])
+    # KSM v1 has no scroll speed to match ConstantScroll or the other ManualSpeed values, only a full stop.
+    stop_at_tick = {start: round((end - start) * 48 / tl.res) for (start, end) in chart.scroll_stops}
     beat_by_measure = {measure: (numerator, denominator) for (measure, numerator, denominator) in tl.beats}
 
     last_tick = _chart_last_tick(button_lanes, laser_lanes, [*camera_options, *spin_tokens])
     last_measure, _ = tl.measure_and_offset(last_tick)
 
-    anchor_ticks = set(bpm_change_at_tick) | set(camera_options) | set(spin_tokens)
+    anchor_ticks = set(bpm_change_at_tick) | set(stop_at_tick) | set(camera_options) | set(spin_tokens)
     for lane in button_lanes + laser_lanes:
         anchor_ticks |= lane.grid_anchor_ticks()
     sorted_anchors = sorted(anchor_ticks)
@@ -183,6 +185,8 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
             if tick in bpm_change_at_tick:
                 lines.append("t=%s" % _format_bpm(bpm_change_at_tick[tick]))
             lines.extend(camera_options.get(tick, ()))
+            if tick in stop_at_tick:
+                lines.append("stop=%d" % stop_at_tick[tick])
 
             for side, lane in zip("lr", fx_lanes):
                 if tick in lane.hold_start_set:

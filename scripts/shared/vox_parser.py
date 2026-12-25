@@ -222,17 +222,41 @@ def parse_laser_track(sections, tl, tag, version):
     return out
 
 
-def parse_camera_segments(sections, tl, control_type):
-    out = []
+def control_rows(sections, control_type, min_fields):
     for line in sections.get("#SPCONTROLER", []) + sections.get("#LOCKED_SPCONTROLER", []):
         fields = line.split()
-        if len(fields) < 6 or fields[1] != control_type:
-            continue
+        if len(fields) >= min_fields and fields[1] == control_type:
+            yield fields
+
+
+def parse_camera_segments(sections, tl, control_type):
+    out = []
+    for fields in control_rows(sections, control_type, 6):
         node_type = int(float(fields[6].lstrip("d"))) if len(fields) > 6 else 0
         out.append(CameraSeg(*tl.tick_and_length(fields[0], int(float(fields[3]))),
                              float(fields[4].lstrip("d")), float(fields[5].lstrip("d")), node_type, int(float(fields[2]))))
     out.sort(key=lambda s: s.tick)
     return out
+
+
+def parse_scroll_stops(sections, tl, end_tick):
+    """(start, end) of each stretch where the notes stand still: a pause in #BPM INFO or a ManualSpeed of 0."""
+    changes = []
+    for fields in (line.split() for line in sections.get("#BPM INFO", [])):
+        changes.append((tl.tick_of_position(fields[0]), "pause", len(fields) > 2 and fields[2].endswith("-")))
+    for fields in control_rows(sections, "ManualSpeed", 5):
+        changes.append((tl.tick_of_position(fields[0]), "speed", float(fields[4].lstrip("f")) == 0.0))
+    changes.sort(key=lambda change: change[0])
+
+    stops, active, start = [], set(), 0
+    for tick, kind, stopped in changes + [(end_tick, "pause", False), (end_tick, "speed", False)]:
+        was_stopped = bool(active)
+        (active.add if stopped else active.discard)(kind)
+        if active and not was_stopped:
+            start = tick
+        elif was_stopped and not active and tick > start:
+            stops.append((start, tick))
+    return stops
 
 
 def parse_tilt_modes(sections, tl):
@@ -266,6 +290,7 @@ class VoxChart:
 
         end_position = self.sec.get("#END POSITION")
         self.end_tick = self.tl.tick_of_position(end_position[0]) if end_position else self._infer_end_tick()
+        self.scroll_stops = parse_scroll_stops(self.sec, self.tl, self.end_tick)
 
     @cached_property
     def camera(self):
