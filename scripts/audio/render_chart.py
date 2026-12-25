@@ -806,6 +806,9 @@ class Render:
         self.left[:], self.right[:] = FX.fx_laser_peak(
             self.left, self.right, block=args.block, knob_per_block=knob_per_block,
             gain_scale=args.peak_gain_scale, max_gain_db=args.peak_max_gain)
+        # Its output is clipped at full scale, so the duck lowers music that has already clipped.
+        for channel in (self.left, self.right):
+            np.clip(channel, -32768.0, 32767.0, out=channel)
 
     def mix_layered_se(self, folder):
         args, tl, n = self.args, self.tl, self.n
@@ -869,17 +872,17 @@ class Render:
         self.applied["PeakFilter (laser)"] = sum(run[0].tab_index == 0 for run in tab_runs(self.laser_pieces))
         self.render_music()
 
+        # EQ slot 0 sits on the music path, upstream of the duck and the SE voices.
         knob_per_block = None
         if not (args.no_laser or args.no_peak):
             knob = self.paramq_knob()
-            if not args.no_duck:
-                self.apply_music_duck(knob)
             knob_per_block = self.knob_per_block(knob)
             self._print_paramq_activity(knob_per_block)
-        # EQ slot 0 sits on the music path, upstream of the SE voices.
-        if knob_per_block is not None and not args.peak_post_se:
-            self.apply_device_paramq(knob_per_block)
-            knob_per_block = None
+            if not args.peak_post_se:
+                self.apply_device_paramq(knob_per_block)
+                knob_per_block = None
+            if not args.no_duck:
+                self.apply_music_duck(knob)
 
         if not args.no_se:
             self.mix_layered_se(folder)
