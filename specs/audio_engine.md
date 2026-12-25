@@ -738,7 +738,7 @@ FUN_1805c6ec0(snd, 0xd, entry.index, 0);   // bank 0xd = ver5/virtical_shot
 
 Bank `0xd` is `/data/sound/ver5/virtical_shot.s3p`, whose two entries hold the same audio as `general_sampler`'s first two. The sample index comes from `event+0x08`, and the code that builds the event always writes 0 there (2026-10-27: `0x1804a2810`, the write is at `0x1804a28f6`). `render_chart.py` plays `general_sampler[0]`, and `--slam-index 1` selects the other.
 
-Both sounds come out a little after their note, because the game checks for them once per frame. On average it's 7 ms for a slam and 11 ms for a chip, give or take 3.5 ms, and `render_chart.py` uses those averages.
+Both sounds are timed against the chart clock, which runs 12 ms behind the song, or 14 ms on one machine type (2026-10-27: `0x18049dc60`). In gameplay videos a slam comes 7 ms after its note on average and a chip 11 ms, give or take 3.5 ms. `render_chart.py` plays both on the note, and `SLAM_DELAY` and `CHIP_DELAY` move them.
 
 Bank table, from `FUN_1805c5960`:
 

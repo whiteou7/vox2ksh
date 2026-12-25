@@ -147,5 +147,5 @@ Needs `numpy` (`scipy` optional, faster) and ffmpeg. `-d` is `1n`, `2a`, `3e`, `
 ## Limits
 
 * Perfect play is assumed. The real game only applies an effect while the button is held.
-* The game checks for slam and chip sounds once per frame, so they come a few milliseconds late, by a different amount each time. The render uses the average: 7 ms for slams, 11 ms for chips.
+* In videos of the game, slam sounds come about 7 ms after their note and chip sounds about 11 ms, by a slightly different amount each time. The render plays them on the note.
 * When a chart starts FX-L and FX-R together, the game plays whichever the player pressed later. The render plays FX-R.

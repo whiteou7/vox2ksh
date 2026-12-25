@@ -202,7 +202,7 @@ Reference captures, every sixth chart (120), effects scored where they sound alo
 
 ## 7.6 Fixes after the port
 
-Error in dB at each version's defaults. Gameplay videos of the current game, 16 charts, all frames: 1.258 at 49b2e92, 1.124 at bbf9d73.
+Error in dB at each version's defaults. Gameplay videos of the current game, 16 charts, all frames: 1.258 at 49b2e92, 1.124 at bbf9d73. bbf9d73 plays slams 7 ms and chips 11 ms after the note (7.7); with both on the note it's 1.241.
 
 By what sounds in the frame at bbf9d73, next to the bare song's error in the same videos, which is the lowest a perfect render could get:
 
@@ -221,7 +221,7 @@ By what sounds in the frame at bbf9d73, next to the bare song's error in the sam
 
 What is left:
 
-* Slams and chips: the game's frame timing (7.7). With every sound moved to its own measured time, those frames go from 1.350 to 0.656, against 0.617 for the bare song.
+* Slams and chips: when each one lands (7.7). With every sound moved to its own measured time, those frames go from 1.350 to 0.656, against 0.617 for the bare song.
 * Flanger: both buttons pressed on the same tick. Of 13 such holds the videos play FX-R 8 times and FX-L 5 times.
 * Gate: the player pressing or letting go 20 to 50 ms early.
 
@@ -249,7 +249,7 @@ Reference captures, the same 120 charts as 7.5, `--se-trim 1.2`:
 
 30 of the charts have a row that drops by over 0.1. Tracing 11 of them commit by commit, the largest first, finds two causes:
 
-* The hit-sound delay (7.7), which is set for the current game and differs in each recording: 1743 5m, 2212 5m, 1857 3e, 2167 5m, 1987 5m, 1680 5m, 2223 5m, and most of 1802 5m.
+* The hit-sound delay (7.7), which is 7 and 11 ms in bbf9d73 and differs in each recording: 1743 5m, 2212 5m, 1857 3e, 2167 5m, 1987 5m, 1680 5m, 2223 5m, and most of 1802 5m.
 * The laser EQ clipping before the duck (7.8), which the older recordings don't show: the High Pass holds of 2229 5m and 2261 5m.
 
 2131 5m has both.
@@ -270,7 +270,11 @@ Time between the note and its sound, by fitting the known sample to what is left
 | gameplay videos of the current game | slam | 7.0 ms | 3.5 ms |
 | gameplay videos of the current game | chip | 11.5 ms | 3.5 ms |
 
-Adding the two delays takes the 16 videos from 1.258 to 1.142.
+That's 335 slams and 73 chips. Medians per video run from 5.7 to 9.9 ms for slams (16 videos) and 9.3 to 12.4 ms for chips (8 videos). All the videos are from one channel, so part of the delay may be that machine's.
+
+Adding the two delays takes the 16 videos from 1.258 to 1.142. They're 0 by default in `render_chart.py`; 7 and 11 ms are the values to try when revising that.
+
+The chart clock is the song position minus 12 ms, or minus 14.08 ms on one machine type (`0x18049dc60`, set up in `0x18049d200`). What makes up the rest of the difference, and why chips come later than slams, isn't known. The sdvxindex.com editor plays both sounds on the note.
 
 Each reference capture has its own delay. Median slam delay in 21 captures with at least 5 clear slams: -13 to +12 ms, between 2 and 9 ms in 15 of them. `1471_helloplanet_sasakure` 5m is at -13, `2212_everythingbk_nora2r` 3e and `2223_chaplet_djtotto` 5m at 0, `2229_kamui_tjhangneil` 5m at 6.5.
 
