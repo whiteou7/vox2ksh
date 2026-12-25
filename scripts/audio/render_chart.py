@@ -36,6 +36,8 @@ CHIP_SAMPLE_NAMES = {
 }
 
 PEAK_DELAY = 0.08
+# The laser EQ and the duck run live, outside the engine's blocks. They're updated every this many samples.
+LIVE_BLOCK = 128
 # Hit sounds play this many samples after their note. The chart runs behind the song in the game, and events wait for
 # the next frame, so these are averages.
 SLAM_DELAY = int(0.007 * SR)
@@ -778,7 +780,7 @@ class Render:
     def apply_music_duck(self, knob):
         args = self.args
         per_block = self.knob_per_block(knob).astype(np.int32)
-        step = np.inf if args.duck_rate is None else args.duck_rate * args.block / float(SR)
+        step = np.inf if args.duck_rate is None else args.duck_rate * LIVE_BLOCK / float(SR)
         gains = np.empty(per_block.size, np.float64)
         gain = 1.0
         for i, knob_value in enumerate(per_block):
@@ -786,25 +788,23 @@ class Render:
                 target = FX.peak_duck_target(knob_value)
                 gain += max(-step, min(step, target - gain))
             gains[i] = gain
-        envelope = np.repeat(gains, args.block)[:self.n].astype(np.float32)
+        envelope = np.repeat(gains, LIVE_BLOCK)[:self.n].astype(np.float32)
         self.left *= envelope
         self.right *= envelope
 
     def knob_per_block(self, knob):
         # Read mid-block, so holding the value for a block adds no lag to the delay.
-        block = self.args.block
-        return knob[np.minimum(np.arange(0, self.n, block) + block // 2, self.n - 1)]
+        return knob[np.minimum(np.arange(0, self.n, LIVE_BLOCK) + LIVE_BLOCK // 2, self.n - 1)]
 
     def _print_paramq_activity(self, knob_per_block):
-        block = self.args.block
         active = int((knob_per_block >= FX.PEAK_KNOB_DEADZONE).sum())
         print("device ParamEq: active in %d/%d blocks (%.1f s), peak knob %d\n"
-              % (active, knob_per_block.size, active * block / float(SR), int(knob_per_block.max())))
+              % (active, knob_per_block.size, active * LIVE_BLOCK / float(SR), int(knob_per_block.max())))
 
     def apply_device_paramq(self, knob_per_block):
         args = self.args
         self.left[:], self.right[:] = FX.fx_laser_peak(
-            self.left, self.right, block=args.block, knob_per_block=knob_per_block,
+            self.left, self.right, block=LIVE_BLOCK, knob_per_block=knob_per_block,
             gain_scale=args.peak_gain_scale, max_gain_db=args.peak_max_gain)
         # Its output is clipped at full scale, so the duck lowers music that has already clipped.
         for channel in (self.left, self.right):
