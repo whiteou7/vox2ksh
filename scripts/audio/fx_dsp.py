@@ -715,141 +715,251 @@ def fx_pitchshift(L, R, mix, amount, block=512, lookahead=None, restarts=()):
     return out[0], out[1]
 
 
-PV_FRAME = 2048         # 0x180784910: 1 << (log2(44100) - 4)
-PV_HOP = PV_FRAME >> 2  # 0x180784910: frame >> 2, i.e. 4x overlap
+# Pitch & Speed's phase vocoder. Phases are 32-bit fractions of a turn, frequencies the same per sample.
+VOC_FRAME = 2048
+VOC_HOP = VOC_FRAME // 4
+VOC_BINS = VOC_FRAME // 2
+VOC_BIN_FREQ = 2 ** 32 // VOC_FRAME
+VOC_TURN = 2.0 ** 32 / (2.0 * math.pi)
+VOC_SPLIT = int(0.55 * VOC_BIN_FREQ)        # neighbours further apart than this are separate tones
+VOC_ESTIMATED_BINS = 100                    # peaks above this bin sit at the bin's own frequency
+VOC_INTERPOLATED_BINS = VOC_FRAME * 10000 // SR
+VOC_RESET_BINS = VOC_FRAME * 8000 // SR
+VOC_ATTACK = int(math.exp(-VOC_HOP / (SR * 0.025)) * 65536.0 + 0.5)
+VOC_LAG_COUNT = int(VOC_HOP // 2 / 2.5)
+VOC_LAGS = np.array([int((VOC_HOP // 2 - VOC_LAG_COUNT) * (i / VOC_LAG_COUNT) ** 3 + i + 0.5)
+                     for i in range(VOC_LAG_COUNT + 1)], np.int64)
+VOC_SIN = np.round(255.0 * np.abs(np.sin(np.arange(1024) * np.pi / 1024.0))).astype(np.int64)
+VOC_SIN2 = np.round(255.0 * np.sin(np.arange(1024) * np.pi / 1024.0) ** 2).astype(np.int64)
 
 
-def _pv_window():
-    return np.hanning(PV_FRAME + 1)[:PV_FRAME].astype(np.float64)
+def _wrap32(x):
+    return ((x + 2 ** 31) & 0xFFFFFFFF) - 2 ** 31
 
 
-def _pv_render(x, hop_a, n_out, track=None):
-    # track(i) gives frame i's analysis position when it isn't i * hop_a.
-    if n_out <= 0:
-        return np.zeros(0, np.float64)
-    win = _pv_window()
-    nbins = PV_FRAME // 2 + 1
-    omega = 2.0 * np.pi * np.arange(nbins) / PV_FRAME
-
-    pad = PV_FRAME // 2
-    src = np.concatenate([np.zeros(pad), np.asarray(x, dtype=np.float64)])
-    nframes = int(np.ceil((n_out + pad) / float(PV_HOP))) + 1
-    at = track(np.arange(nframes)) if track else np.arange(nframes) * hop_a
-    need = max(int(np.ceil(at[-1] + hop_a)), pad + PV_HOP) + PV_FRAME
-    if src.size < need:
-        src = np.concatenate([src, np.zeros(need - src.size)])
-
-    def analyse(a):
-        spec = np.fft.rfft(src[a:a + PV_FRAME] * win)
-        return np.abs(spec), np.angle(spec)
-
-    def deviate(ang, prev, hop):
-        d = ang - prev - omega * hop
-        d -= 2.0 * np.pi * np.round(d / (2.0 * np.pi))
-        return omega + d / hop
-
-    def lock(syn, mag, ang):
-        p = np.flatnonzero((mag[1:-1] > mag[:-2]) & (mag[1:-1] >= mag[2:])) + 1
-        if p.size == 0:
-            return syn
-        edges = np.concatenate([[0], (p[:-1] + p[1:] + 1) // 2, [mag.size]])
-        owner = np.repeat(p, np.diff(edges))
-        return syn[owner] + (ang - ang[owner])
-
-    acc = np.zeros(nframes * PV_HOP + PV_FRAME)
-    norm = np.zeros_like(acc)
-    frozen = None
-    if hop_a <= 0.0:
-        mag0, ang0 = analyse(pad)
-        frozen = (mag0, deviate(analyse(pad + PV_HOP)[1], ang0, PV_HOP), ang0)
-
-    prev = np.zeros(nbins)
-    phase = None
-    for i in range(nframes):
-        if frozen is not None:
-            mag, freq, ang = frozen
-            phase = ang.copy() if phase is None else lock(phase + freq * PV_HOP, mag, ang)
-        else:
-            mag, ang = analyse(int(at[i]))
-            if phase is None:
-                phase = ang.copy()
-            else:
-                phase = lock(phase + deviate(ang, prev, at[i] - at[i - 1]) * PV_HOP, mag, ang)
-            prev = ang
-        o = i * PV_HOP
-        acc[o:o + PV_FRAME] += np.fft.irfft(mag * np.exp(1j * phase)) * win
-        norm[o:o + PV_FRAME] += win * win
-
-    out = acc[pad:pad + n_out] / np.maximum(norm[pad:pad + n_out], 1e-9)
-    if out.size < n_out:
-        out = np.concatenate([out, np.zeros(n_out - out.size)])
-    return out
+def _voc_weight(table, phase):
+    return table[(phase & 0xFFFFFFFF) >> 22]
 
 
-def _pv_channel(x, ratio, speed, n_out):
-    if ratio == 1.0:
-        return _pv_render(x, PV_HOP * speed, n_out)
-    m = int(np.ceil(n_out * ratio)) + 2
-    mid = _pv_render(x, PV_HOP * speed / ratio, m)
-    pos = np.arange(n_out) * ratio
-    return np.interp(pos, np.arange(mid.size), mid)
+def _voc_windows():
+    # Each frame supplies the hop around its centre, crossfaded into the next over about 2 ms.
+    analysis = np.sin(np.arange(VOC_FRAME) * np.pi / VOC_FRAME)
+    t = np.arange(VOC_HOP)
+    fade = min(VOC_HOP * 0.5, SR / 459.0)
+    x = np.clip((t + 0.5 - (VOC_HOP - fade) * 0.5) / fade, 0.0, 1.0)
+    rise = 0.5 - 0.5 * np.cos(x * np.pi)
+    fall = 1.0 - rise
+    weight = analysis[VOC_BINS + t] * fall + analysis[VOC_BINS - VOC_HOP + t] * rise
+    return analysis, rise / weight, fall / weight
 
 
-def _pv_glide_channel(x, ratio, n_out):
-    # As _pv_channel at speed 1, with one pitch ratio per output sample.
-    pos = np.concatenate(([0.0], np.cumsum(ratio[:-1])))
-    end = int(np.ceil(pos[-1])) + 2
-
-    def track(frames):
-        at = frames * float(PV_HOP)
-        return np.interp(at, pos, np.arange(n_out)) + np.maximum(at - pos[-1], 0.0) / ratio[-1]
-
-    mid = _pv_render(x, PV_HOP / float(np.min(ratio)), end, track)
-    return np.interp(pos, np.arange(mid.size), mid)
+VOC_WINDOW, VOC_RISE, VOC_FALL = _voc_windows()
 
 
-def pitch_speed_wet(m):
-    return m * m
+def _voc_regions(mag):
+    # The peak each bin belongs to. A peak owns the bins beside it, every other bin stands alone.
+    region = np.arange(mag.size)
+    peaks = np.flatnonzero((mag[2:-1] > mag[1:-2]) & (mag[2:-1] > mag[3:])) + 2
+    region[peaks + 1] = peaks
+    taken = peaks[(region[peaks - 1] == peaks - 1) | (mag[peaks - 2] < mag[peaks])]
+    region[taken - 1] = taken
+    return region
 
 
-def fx_pitch_glide(L, R, mix, semitones, lookahead):
-    # fx_pitch_speed at speed 1 with one semitone value per sample.
-    n = L.size
-    m = pitch_speed_wet(mixof(mix))
-    ratio = np.exp2(np.asarray(semitones, np.float64) / 12.0)
-    full_left, full_right, at = lookahead
-    need = n + PV_FRAME * 2
-    return tuple(((1.0 - m) * dry + m * _pv_glide_channel(full[at:at + need], ratio, n)).astype(np.float32)
-                 for dry, full in ((L, full_left), (R, full_right)))
+class _Vocoder:
+    def __init__(self):
+        self.phase = np.zeros((2, VOC_BINS), np.int64)      # how far the output's phase runs ahead of the input's
+        self.freq = np.zeros((2, VOC_BINS), np.int64)
+        self.mag = np.zeros((2, VOC_BINS), np.int64)
+        self.region = np.tile(np.arange(VOC_BINS), (2, 1))
+        self.spectrum = np.zeros((2, VOC_BINS), np.complex128)
+        self.tail = np.zeros((2, VOC_HOP))
+
+    def _estimate(self, channel, bins, previous, hop_in):
+        # A peak's frequency from its neighbours' levels, refined at the bottom by the phase it advanced.
+        mag, spectrum = self.mag[channel], self.spectrum[channel]
+        skew = np.arctan2(mag[bins + 1] - mag[bins - 1], mag[bins])
+        freq = (np.trunc(skew * VOC_TURN).astype(np.int64) >> 9) + bins * VOC_BIN_FREQ
+        if hop_in:
+            low = bins < 4 * VOC_BINS // VOC_HOP
+            advance = np.angle(spectrum[bins] * np.conj(previous[bins])) * VOC_TURN
+            excess = _wrap32(freq * hop_in - np.trunc(advance).astype(np.int64))
+            refined = freq - np.trunc(excess / hop_in).astype(np.int64)
+            freq = np.where(low, np.maximum(refined, 0), freq)
+        return freq
+
+    def _split_low_regions(self, region, freq, estimates):
+        # Tones closer than a region's width, down where a bin spans several notes.
+        start, peak = 0, int(region[0])
+        while peak < 12:
+            stop = peak + 1
+            while stop < VOC_BINS and region[stop] == peak:
+                stop += 1
+            if start < peak and freq[peak] - estimates[peak - 1] > VOC_SPLIT:
+                region[start:peak] = peak - 1
+            if peak + 1 < stop and estimates[peak + 1] - freq[peak] > VOC_SPLIT:
+                region[peak + 1:stop] = peak + 1
+            start = stop
+            peak = int(region[stop])
+
+    def _advance(self, amount):
+        for phase, freq, region in zip(self.phase, self.freq, self.region):
+            step = freq[region]
+            split = VOC_BINS // 10
+            phase[:split] += step[:split] * amount >> 17
+            phase[split:] += (step[split:] >> 17) * amount
+            phase[:] = _wrap32(phase)
+
+    def _best_lag(self, count):
+        # The time shift that best lines the loudest peaks up with the input, so attacks stay sharp.
+        if count < 1:
+            return 0
+        lags = np.concatenate((-VOC_LAGS[count - 1:0:-1], VOC_LAGS[:count]))
+        cost, total = np.zeros(lags.size, np.int64), 0
+        for phase, freq, mag, region in zip(self.phase, self.freq, self.mag, self.region):
+            peaks = np.unique(region)
+            loud = peaks[mag[peaks] > mag.max() // 10][:8]
+            shifted = phase[loud][:, None] + freq[loud][:, None] * lags[None, :]
+            cost += (_voc_weight(VOC_SIN, shifted) * mag[loud][:, None]).sum(0)
+            total += int(mag[loud].sum())
+        steps = np.abs(np.arange(1 - count, count))
+        cost += _voc_weight(VOC_SIN, -steps * (2 ** 31 // count)) * (total // 3)
+        # Ties go to the shorter shift.
+        return int(lags[min(range(lags.size), key=lambda i: (cost[i], steps[i], -i))])
+
+    def _align(self, ratio, hop_in, previous_mag, previous_region):
+        # Snaps a peak back to the input's phase on an attack or when it is close, and lets it run otherwise.
+        stretch = hop_in * ratio / VOC_HOP
+        octaves = abs(math.log2(stretch)) if stretch > 0.0 else 0.0
+        lag = self._best_lag(min(int(octaves * VOC_LAG_COUNT * 10 + 0.5), VOC_LAG_COUNT) if hop_in else 0)
+        semitones = octaves * 12.0
+        slack = semitones * 0.85 / 0.2 + 0.15 if stretch > 0.0 and semitones < 0.2 else 1.0
+        slack *= VOC_HOP * 0.01 * VOC_HOP / max(hop_in, VOC_HOP) * (2.0 * math.pi / VOC_FRAME)
+        limit = min(int(math.pi / slack), VOC_RESET_BINS)
+        for ch, (phase, freq, mag, region) in enumerate(zip(self.phase, self.freq, self.mag, self.region)):
+            peaks, owner = np.unique(region, return_inverse=True)
+            aligned = _wrap32(freq[peaks] * -lag)
+            chosen = aligned.copy()
+            low = peaks < limit
+            p, f, now, base = peaks[low], freq[peaks[low]], phase[peaks[low]], aligned[low]
+            level = mag[p]
+            before = previous_mag[ch][previous_region[ch][p]]
+            shared = np.minimum(level, before)
+            sustained = (level < before) | (level * VOC_ATTACK < before * 65536)
+            tolerance = _voc_weight(VOC_SIN2, np.maximum(p * int(slack * VOC_TURN), 0x28F5C28)) * level
+            off = _wrap32(base - now)
+            keep = sustained & (tolerance < _voc_weight(VOC_SIN2, off) * shared)
+            # At the very bottom, half a hop earlier or later will also do.
+            swing = f * int(hop_in * ratio * 0.5 * 65536.0) >> 16
+            later, earlier = _wrap32(off + swing), _wrap32(off - swing)
+            later = np.where(np.abs(off) <= np.abs(later), off, later)
+            nearest = np.where(np.abs(later) <= np.abs(earlier), later, earlier)
+            rescued = ((f < 8 * VOC_BIN_FREQ) & (nearest != off)
+                       & (_voc_weight(VOC_SIN2, nearest) * shared <= tolerance))
+            chosen[low] = np.where(keep, np.where(rescued, now + nearest, now), base)
+            phase[:] = _wrap32(chosen[owner])
+
+    def _lock_stereo(self):
+        self.phase[:, 0] = 0
+        apart = self.phase[1] - self.phase[0]
+        turn = np.exp(1j * apart / VOC_TURN)
+        shared = self.phase[0] + np.trunc(np.angle(self.mag[0] + self.mag[1] * turn) * VOC_TURN).astype(np.int64)
+        self.phase[:] = np.where(apart == 0, self.phase[0], _wrap32(shared))
+
+    def _shifted_spectrum(self, ch, ratio):
+        region = self.region[ch]
+        moved = self.spectrum[ch] * np.exp(1j * self.phase[ch] / VOC_TURN)
+        shift = self.freq[ch][region] * int((ratio - 1.0) * 131072.0 * VOC_BINS) >> 32
+        bins = np.arange(VOC_BINS)
+        above = np.flatnonzero(region > VOC_INTERPOLATED_BINS)
+        split = int(above[0]) if above.size else VOC_BINS
+        out = np.zeros(VOC_BINS + 1, np.complex128)
+        target, part = bins[:split] + (shift[:split] >> 16), (shift[:split] & 0xFFFF) / 65536.0
+        for at, weight in ((target, 1.0 - part), (target + 1, part)):
+            inside = (at >= 0) & (at < VOC_BINS)
+            value = (moved[:split] * weight)[inside]
+            out[:-1] += np.bincount(at[inside], value.real, VOC_BINS) + 1j * np.bincount(at[inside], value.imag, VOC_BINS)
+        at = bins[split:] + (shift[split:] + 0x8000 >> 16)
+        inside = (at >= 0) & (at < VOC_BINS)
+        out[at[inside]] = moved[split:][inside]
+        out[0] = out[0].real
+        return out
+
+    def frame(self, samples, ratio, hop_in, first=False):
+        # samples is the frame around the current position. Returns the hop that ends there.
+        spectrum = np.fft.rfft(np.roll(samples * VOC_WINDOW, -VOC_BINS, axis=1), axis=1)[:, :VOC_BINS]
+        previous, previous_mag, previous_region = self.spectrum, self.mag, self.region
+        amount = 0 if first else int((VOC_HOP * ratio - hop_in) * 65536.0)
+        self._advance(amount)
+        self.spectrum = spectrum
+        self.mag = (np.abs(spectrum) * (65536.0 / VOC_BINS)).astype(np.int64)
+        self.region = np.stack([_voc_regions(mag) for mag in self.mag])
+        for ch in (0, 1):
+            region, freq = self.region[ch], self.freq[ch]
+            peaks = np.unique(region)
+            freq[peaks] = peaks * VOC_BIN_FREQ
+            low = peaks[(peaks > 0) & (peaks <= VOC_ESTIMATED_BINS)]
+            freq[low] = self._estimate(ch, low, previous[ch], hop_in)
+            estimates = np.zeros(14, np.int64)
+            estimates[1:] = self._estimate(ch, np.arange(1, 14), previous[ch], hop_in)
+            self._split_low_regions(region, freq, estimates)
+        self._advance(amount)
+        if not first:
+            self._align(ratio, hop_in, previous_mag, previous_region)
+            self._lock_stereo()
+        out = np.fft.irfft(np.stack([self._shifted_spectrum(ch, ratio) for ch in (0, 1)]), axis=1)
+        block = out[:, -VOC_HOP:] * VOC_RISE + self.tail
+        self.tail = out[:, :VOC_HOP] * VOC_FALL
+        return block
+
+
+def _vocode(full_left, full_right, at, n, ratios, speeds):
+    # n samples starting at `at`, with a pitch ratio and a speed for every hop.
+    count = -(-n // VOC_HOP)
+    ratios, speeds = per_block(ratios, count), per_block(speeds, count)
+    source = [full[at:] / 32768.0 for full in (full_left, full_right)]
+    voc, out, position, owed = _Vocoder(), [], 0, 0
+
+    def around(position):
+        window = np.zeros((2, VOC_FRAME))
+        for row, x in zip(window, source):
+            begin = position - VOC_BINS
+            part = x[max(begin, 0):max(begin + VOC_FRAME, 0)]
+            row[max(-begin, 0):max(-begin, 0) + part.size] = part
+        return window
+
+    voc.frame(around(0), ratios[0], VOC_HOP, first=True)
+    for ratio, speed in zip(ratios, speeds):
+        hop_in = 0
+        if speed > 0.0:
+            step = int(65536.0 / speed + 0.5)
+            hop_in = max(-(-(VOC_HOP * 65536 - owed) // step), 0)
+            owed += hop_in * step - VOC_HOP * 65536
+        position += hop_in
+        out.append(voc.frame(around(position), ratio, hop_in))
+    return np.concatenate(out, axis=1)[:, :n] * 32768.0
 
 
 def fx_pitch_speed(L, R, mix, semitones, speed, block=512, lookahead=None):
+    # mix may hold one value per sample, semitones and speed one per block.
     n = L.size
-    semitones, speed = float(semitones), float(speed)
-    if n <= 0 or (semitones == 0.0 and speed == 1.0):
+    if n == 0:
         return L.astype(np.float32), R.astype(np.float32)
-
-    m = pitch_speed_wet(mixof(mix))
-    ratio = math.pow(2.0, semitones / 12.0)      # 0x18062d92e
-    speed = max(speed, 0.0)
-
-    srcL, srcR = L, R
-    if lookahead is not None:
-        need = int(n * max(speed, 1.0)) + PV_FRAME * 2
-        fl, fr, off = lookahead
-        srcL, srcR = fl[off:off + need], fr[off:off + need]
-
-    wetL = _pv_channel(srcL, ratio, speed, n)
-    wetR = _pv_channel(srcR, ratio, speed, n)
-    if speed == 1.0:
-        refL, refR = L.astype(np.float64), R.astype(np.float64)
+    full_left, full_right, at = lookahead or (L, R, 0)
+    dry = np.stack((L, R))
+    # The engine blends with the dry signal twice, so the wet share is the mix squared.
+    m = np.clip(np.asarray(mix, np.float64) / 100.0, 0.0, 1.0) ** 2
+    normal_speed = np.all(np.equal(speed, 1.0))
+    wet = dry
+    if np.any(m) and (np.any(semitones) or not normal_speed):
+        wet = _vocode(full_left, full_right, at, n, np.exp2(np.asarray(semitones, np.float64) / 12.0), speed)
+    if not normal_speed:
+        dry = _vocode(full_left, full_right, at, n, 1.0, speed)
     else:
-        refL = _pv_channel(srcL, 1.0, speed, n)
-        refR = _pv_channel(srcR, 1.0, speed, n)
-
-    outL = ((1.0 - m) * refL + m * wetL).astype(np.float32)
-    outR = ((1.0 - m) * refR + m * wetR).astype(np.float32)
-    return outL, outR
+        # The dry signal is read from the 4-sample boundary before the start, so it lags by up to 3 samples.
+        index = np.arange(at - at % 4, at - at % 4 + n)
+        dry = np.stack((full_left[index], full_right[index]))
+    return tuple(((1.0 - m) * dry + m * wet).astype(np.float32))
 
 
 EFFECTS = {

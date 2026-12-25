@@ -323,7 +323,7 @@ class Render:
         params = list(effect[1:])
         mix_param = MIX_PARAM.get(effect_id, 0)
         if mix_param < len(params):
-            params[mix_param] *= args.mix_scale
+            params[mix_param] = params[mix_param] * args.mix_scale
         beat = 60.0 / tl.bpm_at(tick)
         resonance = dict(res_scale=args.filter_resonance_scale, res_max_db=args.filter_max_resonance)
 
@@ -517,11 +517,10 @@ class Render:
             fixed[param_index] = value
             return self.apply_button_effect(left.copy(), right.copy(), fixed, tick, lookahead=lookahead)
 
-        if int(effect[0]) == 13 and param_index == 2 and effect[3] == 1.0 and not self.args.no_pitch_speed:
-            semitones = np.where(active, low + (high - low) * np.clip(position, 0.0, 1.0), effect[2])
-            if not semitones.any():
-                return left, right
-            return FX.fx_pitch_glide(left, right, effect[1] * self.args.mix_scale, semitones, lookahead)
+        if int(effect[0]) == 13:
+            # Pitch & Speed takes a moving parameter itself: the mix per sample, the others per block.
+            values = np.where(active, low + (high - low) * np.clip(position, 0.0, 1.0), effect[param_index])
+            return render(values if param_index == 1 else values[::self.args.block])
 
         starts = np.arange(0, left.size, PARAM_ASSIGN_BLOCK)
         live = np.add.reduceat(active, starts, dtype=np.int64)
@@ -531,8 +530,6 @@ class Render:
         if param_index == 1 + MIX_PARAM.get(int(effect[0]), 0):
             values = np.where(live > 0, low + (high - low) * level, effect[param_index])
             weight = np.clip(np.repeat(values, PARAM_ASSIGN_BLOCK)[:left.size] / 100.0, 0.0, 1.0)
-            if int(effect[0]) == 13:
-                weight = FX.pitch_speed_wet(weight)
             dry, wet = render(0.0), render(100.0)
             if dry is None or wet is None:
                 return None
@@ -864,9 +861,7 @@ def build_arg_parser():
     ap.add_argument("--no-pitch-speed", action="store_true",
                     help="diagnostic: leave composite kind 14 (.vox id 13) "
                          "notes dry, which is what this renderer did before "
-                         "4.11. Worth having: the parameter contract is "
-                         "transcribed but the phase vocoder underneath is a "
-                         "stand-in for PhaseGear, not a transcription of it")
+                         "4.11 was transcribed. Exists to A/B the implementation")
     ap.add_argument("--no-auto-tab", action="store_true",
                     help="skip #TRACK AUTO TAB spans, where a laser borrows an "
                          "FX-button effect pair (33.8%% of charts use this). "
