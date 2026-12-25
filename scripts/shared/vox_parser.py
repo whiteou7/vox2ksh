@@ -259,6 +259,16 @@ def parse_scroll_stops(sections, tl, end_tick):
     return stops
 
 
+def parse_hidden_bars(sections):
+    """Measures whose bar line BAROFF hides and BAR doesn't add back."""
+    switches = sorted((parse_position(fields[0])[0], fields[4] == "ON") for fields in control_rows(sections, "BAROFF", 5))
+    hidden = set()
+    for (start, off), (stop, _off) in zip(switches, switches[1:] + [(TABLE_MEASURES, False)]):
+        if off:
+            hidden.update(range(start, stop))
+    return hidden - {parse_position(fields[0])[0] for fields in control_rows(sections, "BAR", 2)}
+
+
 def parse_tilt_modes(sections, tl):
     rows = [(tl.tick_of_position(fields[0]), int(fields[1]))
             for fields in (line.split() for line in sections.get("#TILT MODE INFO", [])) if len(fields) >= 2]
@@ -291,6 +301,7 @@ class VoxChart:
         end_position = self.sec.get("#END POSITION")
         self.end_tick = self.tl.tick_of_position(end_position[0]) if end_position else self._infer_end_tick()
         self.scroll_stops = parse_scroll_stops(self.sec, self.tl, self.end_tick)
+        self.hidden_bars = parse_hidden_bars(self.sec)
 
     @cached_property
     def camera(self):
