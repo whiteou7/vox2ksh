@@ -310,13 +310,17 @@ def fx_laser_peak(L, R, knob=None, block=64, knob_per_block=None,
     return outL, outR
 
 
-def fx_laser_bitcrush(L, R, mix, _rate_unused, knob=None, block=64):
+def fx_laser_bitcrush(L, R, mix, rate, knob=None, block=64):
+    # Where the knob stays at 0, the rate last in use holds: the authored one until the knob has moved.
+    rate = int(rate)
     nb = (L.size + block - 1) // block
     kv = _knob_curve(knob, nb, block)
+    times, values = np.array(knob or [(0.0, 0.0)] * 2, np.float64).T
     outL, outR = L.copy(), R.copy()
     for bi, (i, j) in enumerate(blocks(L.size, block)):
-        vn = clampf(kv(bi) * INV_127, 0.0, 1.0)
-        rate = int(vn * 29.0 + 1.0)
+        after = min(max(int(np.searchsorted(times, i / float(SR))), 1), times.size - 1)
+        if values[after - 1] != 0.0 or values[after] != 0.0:
+            rate = int(clampf(kv(bi) * INV_127, 0.0, 1.0) * 29.0 + 1.0)
         outL[i:j], outR[i:j] = fx_bitcrush(L[i:j], R[i:j], mix, rate, block=block)
     return outL, outR
 
