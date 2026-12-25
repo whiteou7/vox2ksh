@@ -49,6 +49,8 @@ FILTER_MARGIN = 64
 GRID_LOCKED = {1}
 # Laser point effect column value that selects #TAB PARAM ASSIGN INFO's sweep.
 PARAM_SWEEP_EFFECT = 6
+# (effect id, parameter) pairs a laser sweeps in whole steps.
+WHOLE_SWEEPS = {(1, 1), (8, 1), (2, 2), (7, 2)}
 # Index of the mix in an FX-button effect's parameters (row minus its id column); 0 unless listed.
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
@@ -556,7 +558,13 @@ class Render:
         # Pitch & Speed reads its mix at every sample.
         every = 1 if effect_id == 13 and param_index == 1 else block
         live, level = sweep_levels(pieces, np.arange(first, first + left.size, every), closed=effect_id != 13)
-        values = np.where(live, low + (high - low) * level, effect[param_index])
+        sweep = effect_id, param_index
+
+        def swept_value(level):
+            value = low + (high - low) * level
+            return np.floor(value + 0.5) if sweep in WHOLE_SWEEPS else value
+
+        values = np.where(live, swept_value(level), effect[param_index])
         counter = self.flanger_counter
 
         def render(value, a=0, b=None):
@@ -579,14 +587,14 @@ class Render:
 
         if effect_id in (1, 8) and param_index == 1:
             # A new repeat count restarts the effect.
-            values = np.floor(values + 0.5)
             cuts = [0, *(np.flatnonzero(np.diff(values)) + 1), values.size]
             parts = [render(values[a], a * block, b * block) for a, b in zip(cuts, cuts[1:])]
             return tuple(np.concatenate(channel) for channel in zip(*parts))
 
         # Each block comes from a render of the whole span at that block's value, so the effect's own clock runs on.
         # shortcut: values snap to 64 steps to bound the renders; raise it if a slow sweep is heard stepping.
-        values = np.where(live, low + (high - low) * np.round(level * 64.0) / 64.0, effect[param_index])
+        if sweep not in WHOLE_SWEEPS:
+            values = np.where(live, swept_value(np.round(level * 64.0) / 64.0), effect[param_index])
         per_sample = np.repeat(values, block)[:left.size]
         result = np.empty((2, left.size), np.float32)
         for value in np.unique(values):
