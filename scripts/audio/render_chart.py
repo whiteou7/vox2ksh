@@ -44,8 +44,6 @@ PARAM_SWEEP_EFFECT = 6
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
 KNOB_MAX = 127.0
-# Samples of preceding audio the engine's flanger reads.
-FLANGER_HISTORY = 1328
 # LaserPoint.audio_mode values; anything else is normal.
 AUDIO_INVERTED = 1
 AUDIO_OFF = 2
@@ -319,18 +317,6 @@ class Render:
     def quantize_stereo(self, rendered, skip=0):
         return self.quantize_stage(rendered[0][skip:]), self.quantize_stage(rendered[1][skip:])
 
-    def _apply_flanger(self, left, right, params, lookahead):
-        source_left, source_right, at = lookahead
-        history, block = min(at, FLANGER_HISTORY), self.args.block
-        rendered = FX.fx_flanger(np.concatenate((source_left[at - history:at], left)),
-                                 np.concatenate((source_right[at - history:at], right)),
-                                 *params, block=block, counter=self.flanger_counter, history=history)
-        # One flanger serves the whole chart and its LFO never restarts; it advances by whole blocks.
-        if params[2] > 0.0:
-            advanced = self.flanger_counter + -(-left.size // block) * block
-            self.flanger_counter = advanced % int(FX.flanger_wrap(params[2]))
-        return rendered[0][history:], rendered[1][history:]
-
     def apply_button_effect(self, left, right, effect, tick, lookahead=None):
         args, tl, block = self.args, self.tl, self.args.block
         effect_id = int(effect[0])
@@ -351,8 +337,12 @@ class Render:
         if effect_id == 3:
             mix, delay_ms, measures, depth, stages = params[:5]
             measure = beat * tl.beats_per_measure_at(tick)
-            return self._apply_flanger(left, right, (mix, delay_ms, measures / measure, int(depth), stages),
-                                       lookahead)
+            # One flanger serves the whole chart and its LFO never restarts.
+            end = []
+            rendered = FX.fx_flanger(left, right, mix, delay_ms, measures / measure, depth, stages, block=block,
+                                     counter=self.flanger_counter, lookahead=lookahead, end=end)
+            self.flanger_counter = end[0]
+            return rendered
         if effect_id == 4:
             return FX.fx_tapestop(left, right, *params[:3], block=block)
         if effect_id == 5:

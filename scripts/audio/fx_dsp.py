@@ -502,64 +502,67 @@ def fx_sidechain(L, R, mix, period_sec, attack, hold, release, block=64):
     return outL.astype(np.float32), outR.astype(np.float32)
 
 
-def flanger_wrap(rate):
-    return 22050.0 / (max(float(rate), 0.0) * 0.5)
+FLANGER_HISTORY = 1328      # samples of earlier audio the engine reads
+FLANGER_STAGE_LAG = 265.6   # each extra stage runs this many samples behind the last
 
 
-def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64, counter=0, history=0):
-    # counter is the LFO position at the effect's first sample; the first `history` samples precede it.
-    m = mixof(mix)
-    d = clampf(float(delay_ms), 0.1, 3.0) * 44.1
-    rate = max(float(rate), 0.0) * 0.5
-    depth_pct = int(clampf(int(depth_pct), 0, 100))
-    st = clampf(float(stages), 0.0, 4.0)
-    depth = depth_pct * 0.01 * d
-    if rate <= 0.0:
-        return L.copy(), R.copy()
-
-    top = int(math.ceil(st))
-    wrap = 22050.0 / rate
-    quarter = 11025.0 / rate
-    lfo = (counter - history + np.arange(L.size)) % wrap
-    in_block = (np.arange(L.size) - history) % block
-
+def fx_flanger(L, R, mix, delay_ms, rate, depth_pct, stages, block=64, counter=0, lookahead=None, end=None):
+    # mix, delay_ms, rate and depth_pct may hold one value per block. counter is the LFO's position, which the
+    # engine never resets; end, if given, is a list that receives its position afterwards.
     n = L.size
-    curL, curR = L.astype(np.float64), R.astype(np.float64)
-    idx = np.arange(n)
+    count = -(-n // block)
+    m = np.clip(per_block(mix, count), 0.0, 100.0)[:, None] * 0.01
+    d = np.clip(per_block(delay_ms, count), 0.1, 3.0)[:, None] * 44.1
+    rates = np.maximum(per_block(rate, count), 0.0) * 0.5
+    depth = np.clip(np.trunc(per_block(depth_pct, count)), 0.0, 100.0)[:, None] * 0.01 * d
+    stages = clampf(float(stages), 0.0, 4.0)
+    top = int(math.ceil(stages))
 
+    starts = np.empty(count, np.int64)
+    for b in range(count):
+        starts[b] = counter
+        counter += block
+        if rates[b] > 0.0 and counter > 22050.0 / rates[b]:
+            counter -= int(22050.0 / rates[b])
+    if end is not None:
+        end.append(counter)
+
+    full_left, full_right, at = lookahead or (L, R, 0)
+    window = (at - FLANGER_HISTORY + np.arange(count)[:, None] * block
+              + np.arange(FLANGER_HISTORY + block)[None, :])
+    inside = (window >= 0) & (window < full_left.size)
+    cur = [np.where(inside, full[np.clip(window, 0, full.size - 1)], 0.0).astype(np.float64)
+           for full in (full_left, full_right)]
+    cur[1][cur[0] == 0.0] = 0.0
+
+    r = rates[:, None]
+    moving = r > 0.0
+    safe = np.where(moving, r, 1.0)
+    row = np.arange(count)[:, None]
     for p in range(top, -1, -1):
-        sL = np.sin(lfo * rate * TWO_PI_OVER_SR)
-        c2 = (lfo + quarter) % wrap
-        sR = np.sin(c2 * rate * TWO_PI_OVER_SR)
-
-        posL = idx - (sL * depth + d)
-        posR = idx - (sR * depth + d)
-
-        def tap(buf, pos):
-            i0 = np.floor(pos).astype(np.int64)
-            fr = pos - i0
-            if p == 0:
-                # The engine truncates toward zero, so a tap from before the block lands one sample late.
-                i0 += (in_block < idx - pos) & (fr > 0.0)
-            i0 = np.clip(i0, 0, n - 2)
-            return buf[i0] * (1.0 - fr) + buf[i0 + 1] * fr
-
-        wL, wR = tap(curL, posL), tap(curR, posR)
-
-        if p == top:
-            a = m - (1.0 - m) * (top - st)
-            b = (top - st) * m + (1.0 - m)
-            curL = a * wL + b * curL
-            curR = a * wR + b * curR
-        else:
-            curL = m * wL + (1.0 - m) * curL
-            curR = m * wR + (1.0 - m) * curR
-
-        if st >= 1.0 and p == 0:
-            curL *= 1.5
-            curR *= 1.5
-
-    return curL.astype(np.float32), curR.astype(np.float32)
+        offset = int(-p * FLANGER_STAGE_LAG)
+        base = FLANGER_HISTORY + offset
+        j = np.arange(block - offset)[None, :]
+        clock_left = np.trunc(starts[:, None] - p * FLANGER_STAGE_LAG) + j
+        clock_right = np.trunc(11025.0 / safe + clock_left)
+        clock_right -= np.where(clock_right > 22050.0 / safe, np.trunc(22050.0 / safe), 0.0)
+        for ch, clock in enumerate((clock_left, clock_right)):
+            sweep = np.where(moving, np.sin(clock * r * TWO_PI_OVER_SR), 0.0)
+            pos = j - (sweep * depth + d)
+            whole = np.trunc(pos).astype(np.int64)
+            frac = pos - whole
+            frac += frac < 0.0
+            tap = np.clip(whole + base, 0, cur[ch].shape[1] - 2)
+            wet = frac * cur[ch][row, tap + 1] + (1.0 - frac) * cur[ch][row, tap]
+            if p == top:
+                short = top - stages
+                mixed = (m - (1.0 - m) * short) * wet + (short * m + (1.0 - m)) * cur[ch][:, base:]
+            else:
+                mixed = m * wet + (1.0 - m) * cur[ch][:, base:]
+            if stages >= 1.0 and p == 0:
+                mixed *= 1.5
+            cur[ch][:, base:] = mixed
+    return tuple(c[:, FLANGER_HISTORY:].reshape(-1)[:n].astype(np.float32) for c in cur)
 
 
 def fx_wobble(L, R, mix, filter_type, wave_type, freq_a, freq_b,
