@@ -53,8 +53,10 @@ PARAM_SWEEP_EFFECT = 6
 WHOLE_SWEEPS = {(1, 1), (8, 1), (2, 2), (7, 2)}
 # Pairs whose bounds are seconds, not beats. Wobble's rate (6, 6) becomes a period in seconds.
 SECONDS_SWEEPS = {(1, 3), (8, 3), (2, 3), (5, 2), (10, 3), (10, 4), (10, 5)}
-# Pairs that move evenly in pitch: Wobble's two frequencies.
-EXPONENTIAL_SWEEPS = {(6, 4), (6, 5)}
+# Pairs that move evenly in pitch: Wobble's two frequencies and the filters' cutoff.
+EXPONENTIAL_SWEEPS = {(6, 4), (6, 5), (11, 2), (12, 2)}
+# The button filters number their swept parameters mix, cutoff, Q. This is where each one sits in the chart's row.
+FILTER_SWEEPS = {(11, 2): 3, (11, 3): 4, (12, 3): 4}
 # Index of the mix in an FX-button effect's parameters (row minus its id column); 0 unless listed.
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
@@ -563,6 +565,12 @@ class Render:
         every = 1 if effect_id == 13 and param_index == 1 else block
         live, level = sweep_levels(pieces, np.arange(first, first + left.size, every), closed=effect_id != 13)
         sweep = effect_id, param_index
+        param_index = FILTER_SWEEPS.get(sweep, param_index)
+        if effect_id == 11:
+            level = 1.0 - level
+            # shortcut: the low pass starts on its other cutoff only if a C4 = 6 laser covers the whole span.
+            if live.all():
+                effect = [*effect[:3], effect[2], *effect[4:]]
         beat = self.beat_seconds(start)
 
         def swept_value(level):
