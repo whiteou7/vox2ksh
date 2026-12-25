@@ -39,10 +39,10 @@ CHIP_SAMPLE_NAMES = {
 PEAK_DELAY = 0.081
 # The laser EQ and the duck run live, outside the engine's blocks. They're updated every this many samples.
 LIVE_BLOCK = 128
-# Hit sounds play this many samples after their note. The chart runs behind the song in the game, and events wait for
-# the next frame, so these are averages.
-SLAM_DELAY = int(0.007 * SR)
-CHIP_DELAY = int(0.011 * SR)
+# Hit sounds play this many samples after their note. In videos of the game it's 7 ms for slams and 11 ms for chips on
+# average (specs/evidence/audio_engine.md, 7.7).
+SLAM_DELAY = 0
+CHIP_DELAY = 0
 # Every effect reads the song 1.2 times louder, clipped to 16 bits.
 SOURCE_BOOST = 1.2
 # An FX hold with this effect plays the song's _fx.s3v track instead of an effect.
