@@ -36,6 +36,8 @@ CHIP_SAMPLE_NAMES = {
 PEAK_DELAY = 0.08
 # Every effect reads the song 1.2 times louder, clipped to 16 bits.
 SOURCE_BOOST = 1.2
+# An FX hold with this effect plays the song's _fx.s3v track instead of an effect.
+CUSTOM_TRACK_FX = 254
 # Laser filters start this many samples early and run as many past the end.
 FILTER_MARGIN = 64
 # Effect ids whose phase restarts on the beat grid rather than at the note.
@@ -315,7 +317,7 @@ def write_audio(path, left, right, sr, quality=6):
 
 
 class Render:
-    def __init__(self, args, chart, left, right):
+    def __init__(self, args, chart, left, right, custom_track=None):
         self.args = args
         self.chart = chart
         self.sec = chart.sec
@@ -323,6 +325,7 @@ class Render:
         self.left, self.right = left, right
         self.n = left.size
         self.boosted = np.trunc(np.clip(np.stack((left, right)) * SOURCE_BOOST, -32768.0, 32767.0))
+        self.custom_track = custom_track
         self.fxdefs = parse_fx_pairs(self.sec)
         self.tabdefs = parse_effects(self.sec, "#TAB EFFECT INFO")
         self.applied = collections.Counter()
@@ -611,6 +614,12 @@ class Render:
                  for note in notes if note.length > 0]
         return [span for span in spans if span.stop > span.start]
 
+    def _copy_custom_track(self, out, spans):
+        for span in spans:
+            if span.pair_index == CUSTOM_TRACK_FX - 2 and self.custom_track is not None:
+                track = self.custom_track[:, span.start:span.stop]
+                out[:, span.start:span.start + track.shape[1]] = track
+
     def render_music(self):
         # Like the engine: render the song once per combination of held button and laser, then switch between
         # them. The order matters, because one flanger LFO runs through every render.
@@ -620,10 +629,12 @@ class Render:
         for label, spans in zip(("FX-L", "FX-R"), held):
             out = self.boosted.copy()
             self.render_spans(out, spans, label)
+            self._copy_custom_track(out, spans)
             plain.append(out)
             out = out.copy()
             self.render_spans(out, spans, label + " sweep", sweep=True, swept_only=True)
             self.apply_tab_runs(out, spans)
+            self._copy_custom_track(out, spans)
             with_laser.append(out)
 
         laser = self.boosted.copy()
@@ -1007,7 +1018,9 @@ def main(argv=None):
     print("track : %d frames (%.2f s) @ %d Hz" % (left.size, left.size / float(SR), SR))
 
     chart = vox.load(os.path.join(folder, vox_name))
-    render = Render(args, chart, left, right)
+    custom = os.path.splitext(s3v)[0] + "_fx.s3v"
+    custom_track = np.stack(decode_audio(custom, what="FX track")) if os.path.exists(custom) else None
+    render = Render(args, chart, left, right, custom_track)
     print_effect_tables(chart, render.fxdefs, render.tabdefs)
 
     render.apply_chain(folder)
