@@ -650,81 +650,69 @@ def _ps_sinc_into(acc, cursor, grain, count, ratio):
         acc[cursor:end] += contrib.sum(1)[:take].astype(np.float32)
 
 
-def fx_pitchshift(L, R, mix, amount, block=512, legacy_cursor=False):
+def _ps_window(full_left, full_right, at):
+    window = np.zeros((2, PS_BUFLEN), np.float64)
+    for row, full in zip(window, (full_left, full_right)):
+        part = full[at:at + PS_BUFLEN]
+        row[:part.size] = part
+    window[1][window[0] == 0.0] = 0.0
+    return window
+
+
+def fx_pitchshift(L, R, mix, amount, block=512, lookahead=None, restarts=()):
+    # amount may hold one value per block. restarts lists blocks where the output buffer is cleared.
     m = mixof(mix)
-    ratio = ps_ratio(amount)
     n = L.size
-    outL, outR = np.empty(n, np.float32), np.empty(n, np.float32)
-
-    if ratio == 1.0:
-        return L.astype(np.float32), R.astype(np.float32)
-
-    accL = np.zeros(PS_BUFLEN, np.float64)
-    accR = np.zeros(PS_BUFLEN, np.float64)
+    full_left, full_right, at = lookahead or (L, R, 0)
+    out = np.empty((2, n), np.float32)
+    acc = np.zeros((2, PS_BUFLEN + PS_LAG_MAX), np.float64)
+    grain = np.zeros((2, 2 * PS_BUFLEN), np.float64)
     have = 0
-    in_cur = 0
-    hop_total = 0
 
-    for i0, i1 in blocks(n, block):
-        want = i1 - i0
-        guard = 0
-        while have < want:
-            guard += 1
-            if guard > 64 or in_cur >= n:
-                have = want
+    for bi, (i0, i1) in enumerate(blocks(n, block)):
+        if bi in restarts:
+            acc[:], grain[:], have = 0.0, 0.0, 0
+        ratio = ps_ratio(per_block(amount, -(-n // block))[bi])
+        # The input restarts at the block itself, whatever is still waiting in the output buffer.
+        source, read, write = at + i0, 0, 0
+        while have < block:
+            window = _ps_window(full_left, full_right, source)
+            if ratio == 1.0:
+                acc[:, have:block] = window[:, :block - have]
+                have = block
                 break
-            win_l = L[in_cur:in_cur + PS_BUFLEN].astype(np.float64)
-            win_r = R[in_cur:in_cur + PS_BUFLEN].astype(np.float64)
-            if win_l.size < PS_BUFLEN:
-                win_l = np.pad(win_l, (0, PS_BUFLEN - win_l.size))
-                win_r = np.pad(win_r, (0, PS_BUFLEN - win_r.size))
-            zero = win_l == 0.0
-            win_r = np.where(zero, 0.0, win_r)
-
-            lag = _ps_best_lag(win_l)
+            lag = _ps_best_lag(window[0])
+            fade = np.arange(lag) / float(lag)
+            first, second = window[:, read:read + lag], window[:, read + lag:read + 2 * lag]
             if ratio > 1.0:
+                # Repeat one period, then speed up.
                 hop = int(lag / (ratio - 1.0) + 0.5)
-                count = hop
+                stop = min(hop, PS_BUFLEN - read)
+                grain[:, write:write + lag] = first
+                grain[:, write + lag:write + 2 * lag] = (1.0 - fade) * second + fade * first
+                if stop > lag:
+                    grain[:, write + 2 * lag:write + lag + stop] = window[:, read + lag:read + stop]
+                count, read, write = hop, read + hop, write + hop + lag
             else:
+                # Drop one period, then slow down.
                 hop = int(lag / (1.0 / ratio - 1.0) + 0.5)
-                count = hop + lag
-            hop = max(hop, 1)
+                stop = min(hop, PS_BUFLEN - read - lag)
+                grain[:, write:write + lag] = (1.0 - fade) * first + fade * second
+                if stop > lag:
+                    grain[:, write + lag:write + stop] = window[:, read + 2 * lag:read + lag + stop]
+                count, read, write = hop + lag, read + hop + lag, write + hop
+            # Every pass resamples from the start of the grain buffer.
+            for channel in (0, 1):
+                _ps_sinc_into(acc[channel], have, grain[channel], count, ratio)
+            have += count
+            source += read
 
-            span = max(hop, lag)
-            gl = np.zeros(span + PS_LAG_MAX, np.float64)
-            gr = np.zeros(span + PS_LAG_MAX, np.float64)
-            j = np.arange(lag)
-            wdn = (lag - j) / float(lag)
-            wup = j / float(lag)
-            gl[:lag] = wdn * win_l[:lag] + wup * win_l[lag:2 * lag]
-            gr[:lag] = wdn * win_r[:lag] + wup * win_r[lag:2 * lag]
-            if span > lag:
-                tail = min(span - lag, PS_BUFLEN - 2 * lag)
-                if tail > 0:
-                    gl[lag:lag + tail] = win_l[lag:lag + tail]
-                    gr[lag:lag + tail] = win_r[lag:lag + tail]
-
-            _ps_sinc_into(accL, have, gl, count, ratio)
-            _ps_sinc_into(accR, have, gr, count, ratio)
-
-            have = min(have + count, PS_BUFLEN)
-            hop_total += hop
-            in_cur += hop_total if legacy_cursor else hop
-
-        take = min(want, have)
-        outL[i0:i0 + take] = (1.0 - m) * L[i0:i0 + take] + m * accL[:take]
-        outR[i0:i0 + take] = (1.0 - m) * R[i0:i0 + take] + m * accR[:take]
-        if take < want:
-            outL[i0 + take:i1] = L[i0 + take:i1]
-            outR[i0 + take:i1] = R[i0 + take:i1]
-
-        have = max(have - want, 0)
-        accL[:have] = accL[want:want + have]
-        accR[:have] = accR[want:want + have]
-        accL[have:] = 0.0
-        accR[have:] = 0.0
-
-    return outL, outR
+        for channel, dry in enumerate((L, R)):
+            out[channel, i0:i1] = (1.0 - m) * dry[i0:i1] + m * acc[channel, :i1 - i0]
+        have -= block
+        acc[:, :-block] = acc[:, block:].copy()
+        acc[:, -block:] = 0.0
+    return out[0], out[1]
 
 
 PV_FRAME = 2048         # 0x180784910: 1 << (log2(44100) - 4)

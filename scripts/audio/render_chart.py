@@ -358,9 +358,7 @@ class Render:
         if effect_id == 7:
             return FX.fx_bitcrush(left, right, params[0], int(params[1]), block=block)
         if effect_id == 9 and not args.no_pitchshift:
-            mix, amount = params[:2]
-            return FX.fx_pitchshift(left, right, mix, amount, block=block,
-                                    legacy_cursor=args.pitchshift_legacy_cursor)
+            return FX.fx_pitchshift(left, right, params[0], params[1], block=block, lookahead=lookahead)
         if effect_id == 10 and not args.no_tapestop_ex:
             mix, speed, *beats = params[:5]
             duration, preroll, window = (b * beat for b in beats)
@@ -869,13 +867,6 @@ def build_arg_parser():
                          "4.11. Worth having: the parameter contract is "
                          "transcribed but the phase vocoder underneath is a "
                          "stand-in for PhaseGear, not a transcription of it")
-    ap.add_argument("--pitchshift-legacy-cursor", action="store_true",
-                    help="diagnostic: advance Pitch Shift's input cursor by a "
-                         "running TOTAL of hops rather than the current pass's "
-                         "hop, an early misreading of the disassembly that "
-                         "makes the read position accelerate through a held "
-                         "note. Measured -0.8 dB against the default over 8 "
-                         "charts; kept only to reproduce that (audio_engine.md 4.10)")
     ap.add_argument("--no-auto-tab", action="store_true",
                     help="skip #TRACK AUTO TAB spans, where a laser borrows an "
                          "FX-button effect pair (33.8%% of charts use this). "
