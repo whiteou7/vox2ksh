@@ -9,6 +9,8 @@ KSH_STEPS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno"
 N_STEPS = len(KSH_STEPS) - 1
 
 RDP_TOL = 1.0 / 500
+LOOSE_LEG_GAIN = 2 / N_STEPS
+SHIFT_GAIN = 0.5 / N_STEPS
 
 SLAM_GAP_FRAC = 32
 
@@ -154,9 +156,39 @@ def _keep_straight_laser(polyline, min_gap, lead_ticks=0, tol=RDP_TOL):
     return pts
 
 
+def _leg_error(polyline, start, end):
+    (t0, v0), (t1, v1) = start, end
+    return max((abs(v - (v0 + (v1 - v0) * (t - t0) / (t1 - t0))) for t, v in polyline if t0 < t < t1), default=0.0)
+
+
+def _refit_loose_legs(polyline, kept, min_gap, lead_ticks=0):
+    """The spacing pass can drop a corner that fits a little later, or keep the sample next to the best one."""
+    points = list(kept)
+    points[0] = (points[0][0] + lead_ticks, points[0][1])
+
+    def best_between(before, after):
+        def error(point):
+            return max(_leg_error(polyline, before, point), _leg_error(polyline, point, after))
+        fits = [(error(p), p) for p in polyline if before[0] + min_gap <= p[0] <= after[0] - min_gap]
+        return min(fits, default=(math.inf, None)), error
+
+    i = 1
+    while i < len(points):
+        (gap_error, point), _error = best_between(points[i - 1], points[i])
+        if gap_error < _leg_error(polyline, points[i - 1], points[i]) - LOOSE_LEG_GAIN:
+            points.insert(i, point)
+        i += 1
+    for i in list(range(1, len(points) - 1)) * 2:
+        (new_error, point), error = best_between(points[i - 1], points[i + 1])
+        if new_error < error(points[i]) - SHIFT_GAIN:
+            points[i] = point
+    return [kept[0]] + points[1:]
+
+
 def decimate_segment(polyline, min_gap, tol=RDP_TOL, lead_ticks=0):
     simplified = _keep_straight_laser(_douglas_peucker(polyline, tol), min_gap, lead_ticks)
-    return _enforce_min_gap(simplified, min_gap, lead_ticks)
+    kept, tight = _enforce_min_gap(simplified, min_gap, lead_ticks)
+    return _refit_loose_legs(polyline, kept, min_gap, lead_ticks), tight
 
 
 def _split_into_runs(laser_points):

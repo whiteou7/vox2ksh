@@ -14,7 +14,7 @@ Each measure picks its own line count as the gcd over its events. The chart is f
 
 ## Lasers
 
-Vox lasers are pre-sampled curves, sometimes as fine as 1/64 of a measure. ksh v1 can only join points with `:` or a slam, so each curve is thinned in two steps: Douglas-Peucker, then a minimum-spacing pass. All of it lives in `laser_curves.py`.
+Vox lasers are pre-sampled curves, sometimes as fine as 1/64 of a measure. ksh v1 can only join points with `:` or a slam, so each curve is thinned in three steps: Douglas-Peucker, a minimum-spacing pass, then a refit that moves a point to a better sample, or adds one where a stretch is clearly off and has room. All of it lives in `laser_curves.py`.
 
 * Steps of up to two units of the 0 to 127 scale are held flat where the game holds them (`vox_format.md`). The audio renderer's filters still follow the written position.
 * Width: the vox wide flag becomes `laserrange_l`/`laserrange_r=2x`. A section has one width, the value most of its points carry, wide in a tie.
