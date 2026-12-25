@@ -10,7 +10,7 @@ Each measure picks its own line count as the gcd over its events. The chart is f
 
 Vox lasers are pre-sampled curves, sometimes as fine as 1/64 of a measure. ksh v1 can only join points with `:` or a slam, so each curve is thinned in two steps: Douglas-Peucker, then a minimum-spacing pass. All of it lives in `laser_curves.py`.
 
-* Width: the vox wide flag becomes `laserrange_l`/`laserrange_r=2x`.
+* Width: the vox wide flag becomes `laserrange_l`/`laserrange_r=2x`. A section has one width, the value most of its points carry, wide in a tie.
 * Continuity: two non-slam points can never sit closer than a 24th note, or ksh reads them as a slam (its cutoff is 1/32). The limit is a note value, not a fraction of the measure.
 * Real same-tick slams are kept. By default the slam ends `SLAM_GAP_FRAC` (a 32nd note) after it starts, as in hand charts (`--no-slam-gap` turns this off). In a dense chain with less room, the end backs off to one tick before the collision.
 * A 32nd-note slam can't be written in ksh. `Run.tight` flags it.

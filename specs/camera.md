@@ -9,13 +9,15 @@ Initially, the tool used regression to map the game's tilt/zoom values to match 
 `shared/vox_parser.py` parses four control types into `VoxChart.camera`: `tilt`, `cam_rotx`, `cam_radi` and `bil_rotz`, plus the `#TILT MODE INFO` rows as `tilt_mode`. It reads `#LOCKED_SPCONTROLER` like `#SPCONTROLER` and splits rows on any whitespace, as the game does. `Realize`, `SpecialN`, `Morphing2`, `LaneY` and the rest stay raw.
 
 ```
-C0=timing  C1=control-type  C2=2 (rarely 1 or 3)  C3=length(cells)  C4=start  C5=end  C6=node-type(Tilt only)  C7=0
+C0=timing  C1=control-type  C2=2 (start from C4; any other value starts from the current position)  C3=length(cells)  C4=start  C5=end  C6=node-type(Tilt only)  C7=0
 ```
 
 ## Zoom
 
 * `CAM_RotX` maps positively to `zoom_top`. `CAM_Radi` maps negatively to `zoom_bottom`.
 * `ROTX_TO_ZOOM_TOP = 140.0` and `RADI_TO_ZOOM_BOTTOM = -125.0`, picked as central values.
+* The game's own scale isn't linear. The chart's `Realize` rows turn both values into a real angle and distance through a parabola (`vox_format.md`). The converter doesn't use them.
+* Rows whose C2 isn't 2 start from the current position in the game. The converter starts them from C4. Only the two tutorial charts have such rows.
 
 ## Tilt
 
@@ -154,4 +156,4 @@ Each charter picks one scale per song, so pooling samples hides the law. 24 is t
 
 The length is `C8` up to format 12 and `C9` from format 13, for every roll type. An earlier version said this applied only to types 6 and 7, so converted v13 charts dropped every explicit length and fell back to the default.
 
-The shift comes from the game's row parser, which reads all ten columns before it looks at the roll type. Details are in `vox_format.md`. `shared/vox_parser.py` resolves this per chart, so `camera_events.py` has no version test. The v13 length unit is assumed to match v10 and v12, since no v13 chart has hand-chart coverage.
+The shift comes from the game's row parser, which reads all ten columns before it looks at the roll type. Details are in `vox_format.md`. `shared/vox_parser.py` resolves this per chart, so `camera_events.py` has no version test. The v13 length is in the same unit as v10 and v12: the game stores both in one field and reads it without looking at the version.
