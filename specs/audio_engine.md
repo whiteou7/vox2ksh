@@ -20,10 +20,37 @@
 | `0x18062e310` | grid snap, `samplesPerBeat = trunc(2646000 / BPM)` (2646000 = 44100*60) |
 | `0x180796b80` / `0x18076f5d0` / `0x18076b420` | `sincosf` / `sinf` / `powf` |
 
+Addresses in this file are from the older build unless noted. The same functions in the 2026-10-27 build:
+
+| function | older | 2026-10-27 |
+|---|---|---|
+| generator | `0x180628b50` | `0x1806e28d0` |
+| dispatcher / animated dispatcher | `0x18062e3d0` / `0x180633360` | `0x1806e8b00` / `0x1806ee250` |
+| render chart / laser runs | `0x18062ef70` / `0x18062ea60` | `0x1806e9540` / `0x1806e9040` |
+| laser merge | `0x1802409f0` | `0x1803016f0` |
+| x1.2 copy | `0x1806282b0` | `0x1806e2030` |
+| grid snap | `0x18062e310` | `0x1806e8a40` |
+| LPF / HPF / BPF | `0x18063df40` / `0x18063e500` / `0x18063eb10` | `0x1806fb070` / `0x1806fb630` / `0x1806fbc40` |
+| Flanger | `0x18063f420` | `0x1806fc550` |
+| Bit Crusher | `0x18063fc60` | `0x1806fcd90` |
+| Retrigger / Echo | `0x18063ffb0` | `0x1806fd0e0` |
+| Tape Stop / Tape Stop Ex | `0x180640700` / `0x180640c20` | `0x1806fd830` / `0x1806fdd50` |
+| Wobble | `0x1806414f0` | `0x1806fe620` |
+| Side Chain | `0x180641770` | `0x1806fe8a0` |
+| Gate | `0x180641d20` | `0x1806fee50` |
+| Pitch Shift | `0x1806429b0` | `0x1806ffae0` |
+| `ApplyPitchAndSpeed` / its wrapper | `0x18062ca80` / `0x180632c10` | `0x1806e6bc0` / `0x1806ed2b0` |
+| PhaseGear ctor / per block | `0x180620010` / `0x180620860` | `0x1806d3090` / `0x1806d38e0` |
+| PhaseGear core init / signal init / synthesis | `0x180784910` / `0x180787e20` / `0x1807894b0` | `0x180851300` / `0x180854810` / `0x180855ea0` |
+| Excerpt (id 14) | none | `0x1806ed9d0` |
+
+The effects are the same in both builds. The newer one adds Excerpt (§4.12) and counts a laser that ends exactly where a hold starts as overlapping it (§6.3).
+
 ## 2. Signal path
 
 ```
 .s3v (16-bit PCM, 44100 Hz stereo)
+  -> x1.2, clamp to [-32768, 32767], truncate
   -> FUN_18063d9e0   float L[], R[] holding raw int16 magnitudes (+-32768, no /32768 anywhere)
   -> one effect      dry at gen+0x38/0x40, wet at gen+0x58/0x60
   -> FUN_18063dc40   clamp to [-32768, 32767], truncate toward zero, write interleaved int16
@@ -32,7 +59,10 @@
 * Sample rate is fixed at 44100. `0.00014247585` = 2pi/44100 is in every filter.
 * All math is single-precision float, coefficients included.
 * Dry/wet: `out = (1-mix)*dry + mix*wet`, `mix = clamp(param, 0, 100) / 100`. A few effects add makeup gain to the wet term.
-* Processing is blocked. The block length is `gen+0x1a0`, the audio callback's frame count. Coefficients and LFOs update once per block, so the output depends on block size; match `--block` when comparing against a capture. Laser filters start 64 samples early. Only Retrigger is snapped to the musical grid (§5.2).
+* The whole song is rendered while it loads, in blocks of 512 samples (`gen+0x1a0`). Coefficients and LFOs update once per block, and most effects run to the end of their last block, past the end of the note.
+* LPF and HPF start 64 samples early, run 64 samples past the end, and use their first block only to settle.
+* Only Retrigger is snapped to the musical grid (§5.2).
+* The boost applies to everything rendered here, so a hold or a laser plays 1.58 dB louder than the bare song, which plays as it is in the file.
 * `FUN_18063d9e0` zeroes both channels of any frame whose left sample is exactly 0.
 
 ## 3. Effect inventory
@@ -54,6 +84,9 @@ The `.vox` id (`#FXBUTTON EFFECT INFO` column 1) maps to an internal kind in `FU
 | 11 | 12 | 0x70 | 4 | `0x180630110` | `0x18063df40` | Low Pass |
 | 12 | 13 | 0x88 | 4 | `0x180630760` | `0x18063e500` | High Pass |
 | 13 | 14 | 0x190 | 3 | `0x180632c10` | `ApplyPitchAndSpeed` | Pitch & Speed (§4.11) |
+| 14 | 15 | | 7 | inline | `0x1806ed9d0` (2026-10-27) | Excerpt (§4.12) |
+
+An FX hold can also name effect 254, which plays the same stretch of `<song>_fx.s3v` instead of running an effect.
 
 Lasers (`#TAB EFFECT INFO`) reuse the same vectors and leaves, registered into a second map (`gen+0x58`, against `gen+0x38`) by `FUN_180639290/360/430`:
 
@@ -76,6 +109,7 @@ Column order per type, from reader `FUN_180239810` / writer `FUN_1800d40c0`:
 7  -> %d, %f,  %d                      8  -> %d, %d, %f, %f, %f, %f, %f, %f
 9  -> %d, %f,  %f                      10 -> %d, %f, %f, %f, %f, %f
 11 -> %d, %f,  %f, %f, %f              12 -> %d, %f, %f, %f, %f
+13 -> %d, %f,  %f, %f                  14 -> %d, %f, %f, %d, %f, %f, %f, %f
 TAB 1/2 -> %d, %f, %f, %f, %f          TAB 3 -> %d, %f, %d
 ```
 
@@ -119,7 +153,7 @@ The filter history is float. `FUN_18063e500` keeps raw filter outputs in float b
 
 The engine uses the authored Q unscaled: wrapper `FUN_180630760` passes mix, cutoff and Q straight to `FUN_18063e500`. Tab LPF/HPF definitions are mostly Q=0.7 (no peak), Q=3.0 (+9.5 dB) or Q=5.0 (+14.0 dB). Wobble is almost always Q=1.4 and has its own makeup gain.
 
-`render_chart.py` caps the resonant peak of every LPF/HPF that takes a chart Q (laser and FX-button, not Wobble) at 6 dB by default (`--filter-max-resonance`) for listening comfort. `--filter-max-resonance 99` renders the transcription, and `fx_dsp.damp_resonance`'s own defaults are inert. To reproduce numbers measured before the cap, including §4.1 and §9, pass `--extra="--filter-max-resonance 99"` along with the §7.1 flags.
+`render_chart.py` renders the authored Q. `--filter-max-resonance DB` caps the resonant peak of every LPF/HPF that takes a chart Q (laser and FX button, not Wobble) for listening comfort, and `--filter-resonance-scale` scales it.
 
 ### 4.2 Laser / knob sweep (wrappers `0x180630110` LPF, `0x1806303f0` + `0x180630760` HPF)
 
@@ -145,7 +179,9 @@ Each laser's knob comes from its position (0 left, 1 right) and its audio mode, 
 
 When both lasers are live, the one with the larger knob drives, with its own effect (C4). The other isn't heard. The same knob drives the peak filter (§7) and the TAB PARAM ASSIGN sweep.
 
-Laser Bit Crusher (`0x180630a20`) ignores the chart rate once the knob moves: `rate = int(clamp(v/127, 0, 1) * 29.0 + 1.0)`, 1 to 30.
+The peak filter gets its knob through a queue, 80 ms late. A laser with its own effect (C4 other than 0) silences the filter at once, and when it reaches the front of the queue it empties the queue, taking the values behind it along.
+
+Laser Bit Crusher (`0x180630a20`) ignores the chart rate once the knob moves: `rate = int(clamp(v/127, 0, 1) * 29.0 + 1.0)`, 1 to 30. In a block where the segment has both knobs at 0, the last rate used holds, and that's the chart's own rate until the knob has moved. It leaves the first block of a run dry.
 
 ### 4.3 Bit Crusher (`0x18063fc60`)
 
@@ -189,7 +225,7 @@ delayed = dry[i - rep*seg]
 out = (1-m)*dry + m*wet
 ```
 
-The leading integer is the repeat `count`, passed through unchanged (`0x180631285`). Id 8 (Echo) feeds the same routine with a 7th field that the wrapper reads. It's `0.00` in every chart, and its purpose is unknown.
+The leading integer is the repeat `count`, passed through unchanged (`0x180631285`). Id 8 (Echo) feeds the same routine and has a 7th field, a lead time in beats: the repeat cycle starts that long before the note, and only the blocks inside the note are kept. It's `0.00` in every chart.
 
 ### 4.5 Gate (`0x180641d20`)
 
@@ -204,6 +240,8 @@ g   = float(patternTable[idx] * 0.0322)        # int32 table, double multiply
 out = (1-m)*x + m*x*g
 ```
 
+The gain changes at most once in a block. If a step boundary falls inside a block, the gain switches there from the step at the block's start to the step at its end. The counter wraps when it passes `period`, at a block boundary. BPM is read again every block.
+
 The 16-entry int32 table at `struct+0x10` defaults (from `FUN_18022db60`) to `{32, 4}` repeated 8 times, giving gains of 1.0304 (+0.26 dB) and 0.1288 (-17.8 dB).
 
 ### 4.6 Tape Stop (`0x180640700`)
@@ -215,7 +253,7 @@ dur   = clamp(durSec, 0.1, 2.0)
 total = dur * 44100
 step  = 1 / total
 
-if written + N >= total:   out = (1-m)*dry
+if written + N >= total:   out = (1-m)*dry      # tested once per block
 else:
     append dry block to the record buffer
     for each sample:
@@ -233,36 +271,34 @@ Playback rate is about `1/(1 + idx*step*speed)`, a hyperbolic slow-down, while `
 
 ### 4.6b Tape Stop Ex (`0x180640c20`)
 
-Id 10 fades in from a floor, where Tape Stop fades out. Params: `mix, speed, duration, preroll, window`. The three time fields are in beats: wrapper `0x1806320d0` multiplies them by `60/BPM` (`0x180632170` to `0x18063218a`) and re-reads BPM every block. After conversion, in seconds:
+Id 10 winds the track down like Tape Stop, stays silent, then spins it back up to the live track. Params: `mix, speed, duration, preroll, window`. The three time fields are in beats: wrapper `0x1806320d0` multiplies them by `60/BPM` (`0x180632170` to `0x18063218a`). After conversion, in seconds:
 
 ```
 m       = clamp(mix, 0, 100) / 100
 speed   = clamp(speed, 1.0, 10.0)
 dur     = clamp(duration, 0.1, 2.0) * 44100
-window  = clamp(window,   0.1, 2.0) * 44100    # spin-up window
+window  = clamp(window,   0.1, 2.0) * 44100
 preroll = max(preroll, 0.0) * 44100            # no upper clamp
 ```
 
-State is a running absolute sample position `pos` at `this+0x214`, incremented by block length per call. Three phases:
+The phase is chosen once per block, from the position `end` at the end of the block:
 
-* `pos < min(preroll, dur)`: dry passes through.
-* `min(preroll, dur) <= pos <= preroll + window`: active. On first entry the dry samples are copied once into a record buffer (`this+0x40`/`0x41`, one-shot flag `this+0x45`). Per sample, `phase` counting from 0:
+* `end < min(dur, preroll)`: wind down. The same tape read as §4.6, over `dur`, with the envelope `1 - t/dur`.
+* `end <= preroll`: silent, `(1-m)*dry`.
+* `end <= preroll + window`: spin up. `i` counts samples of this phase, `position` starts at 0, and `frac` restarts at 0 in every block:
   ```
-  env  = clamp( (phase/window)*(1 - floor) + floor, <= 1.0 )     # floor = this+0x46
   if frac < 1.0:
-      phase += 1
-      frac  += (window - phase)*speed/window + 1.0
-      frac   = max(frac, 1.0)
+      position += 1
+      frac = max(frac + (window - i)*speed/window + 1.0, 1.0)
   frac -= 1.0
-  idx  = (window - recordLen) + phase
-  out  = m * env * record[idx] + (1-m) * dry
+  env  = min(i/window * (1 - floor) + floor, 1.0)
+  wet  = track[phaseStart + int(window) - steps + position]
+  out  = m * env * wet + (1-m) * dry
   ```
-  The envelope ramps up from `floor` to 1.0 while the read head speeds up: a spin-up.
-* `pos > preroll + window`: `(1-m)*dry`.
+  `steps` is how far the tape travels over the whole window, so the read head meets the live track as the window ends.
+* after that: dry.
 
-The record buffer comes from the track, not the note. It's up to `window` long and often runs past the note's end, so `fx_tapestop_ex` takes `lookahead=(fullL, fullR, offset)`. A note shorter than its preroll produces nothing, so many id-10 notes are silent.
-
-The floor is fitted, because nothing traced writes `this+0x46`. 0.5 ships, and `--tapestop-ex-floor` overrides it. The field at `this+0x224` is also untraced.
+`floor` is the wind-down envelope's last value, or 0 if there was no wind-down. The spin-up reads the track itself, often past the note's end, so `fx_tapestop_ex` takes `lookahead=(fullL, fullR, offset)`.
 
 ### 4.7 Side Chain (`0x180641770`)
 
@@ -316,9 +352,9 @@ for pass in ceil(st) .. 0:
         counter += 1 ; wrap at 22050/rate
 ```
 
-One flanger serves the whole chart. `counter` is a generator field (`gen+0x100`) set to zero only when the generator is built, so each hold carries on from where the last one ended, in render order (§5.4). A hold advances it by whole 512-sample blocks.
+One flanger serves the whole chart. `counter` is a generator field (`gen+0x100`) set to zero only when the generator is built, so each hold carries on from where the last one ended, in render order (§5.4). A hold advances it by whole 512-sample blocks, and it drops by `int(22050/rate)` at the block boundary where it passes `22050/rate`.
 
-Each pass reads up to `gen+0xcc` = 1328 samples of source from before the hold. `floor(pos)` is a truncation toward zero, so in the last pass a tap that falls before its block lands one sample late.
+Each block runs every pass over its own window, which starts `gen+0xcc` = 1328 samples of source before the block. Pass `p` starts `int(p * 265.6)` samples before the block, its LFO as well, so the passes after it have processed audio to read back into. `floor(pos)` is a truncation toward zero, so in the last pass a tap that falls before its block lands one sample late. BPM is read again every block.
 
 ### 4.9 Wobble (`0x1806414f0`)
 
@@ -350,7 +386,7 @@ periodSec = (60 / BPM) / C6
 
 So `6, 0, 3, 80.00, 500.00, 18000.00, 4.00, 1.40` is an LPF with a log-triangle wave, 80% wet, sweeping 500 to 18000 Hz at 4 wobbles per beat, Q=1.4.
 
-The LFO counter restarts at every note. It's a member at `this+0x238`, but `FUN_180632820` zeroes it before each note's block loop (`mov dword ptr [rax + 0x238], 0` at `0x1806329eb`), so it carries across blocks only within a note. BitCrusher's hold position and Gate's step counter don't carry across notes either.
+BPM is read again every block, so `period` follows a tempo change. The LFO counter restarts at every note. It's a member at `this+0x238`, but `FUN_180632820` zeroes it before each note's block loop (`mov dword ptr [rax + 0x238], 0` at `0x1806329eb`), so it carries across blocks only within a note. BitCrusher's hold position and Gate's step counter don't carry across notes either.
 
 ### 4.10 Pitch Shift (`0x1806429b0`)
 
@@ -384,23 +420,32 @@ Object layout (ctor `FUN_18063d5d0`; all three buffer pairs are `PS_BUFLEN` floa
 | `0x278` | 17640, accumulator capacity |
 | `0x280`/`0x288` | output accumulator L/R |
 
+Each block starts its input at the block's own first sample, whatever is still waiting in the output accumulator, then runs passes until the accumulator holds a block.
+
 Stage 1, pitch period: each pass reloads the 17640-frame window from the source cursor, then autocorrelates 441 left-channel samples at every lag from 132 to 882 (`0x84` to `0x372`, 50 to 334 Hz), keeping a running max in a double. The winning lag applies to both channels. Ties keep the earlier lag, so a silent window gives 132. The loader zeroes both channels where the left sample is 0 (`0x180642b43`), like `FUN_18063d9e0`.
 
-Stage 2, grain (SOLA splice): a triangular crossfade over `lag` samples, then a copy tail:
+Stage 2, grain (SOLA splice). `c` is the read position inside the window and `w` the write position in the grain buffer, both 0 at the block's first pass. `f = j/lag`:
 
 ```
-grain[j]     = ((lag-j)/lag)*in[c+j] + (j/lag)*in[c+lag+j]      j in [0, lag)
-grain[lag..] = in[c+lag..]                                       bounded by 17640
-hop = int(lag / (1/ratio - 1) + 0.5)   if ratio < 1
-    = int(lag / (ratio - 1) + 0.5)     if ratio > 1
+ratio < 1 (drop one period):
+    hop = int(lag / (1/ratio - 1) + 0.5)
+    grain[w+j]     = (1-f)*in[c+j] + f*in[c+lag+j]              j in [0, lag)
+    grain[w+lag..] = in[c+2*lag ..]                              up to hop samples from w
+    count = hop + lag ;  c += hop + lag ;  w += hop
+ratio > 1 (repeat one period):
+    hop = int(lag / (ratio - 1) + 0.5)
+    grain[w+j]       = in[c+j]                                   j in [0, lag)
+    grain[w+lag+j]   = (1-f)*in[c+lag+j] + f*in[c+j]             j in [0, lag)
+    grain[w+2*lag..] = in[c+lag ..]                              up to hop+lag samples from w
+    count = hop ;  c += hop ;  w += hop + lag
 ```
 
-This changes duration without a discontinuity, not pitch.
+This changes duration without a discontinuity, not pitch. The source cursor also advances by `c` after each pass.
 
 Stage 3, 25-tap windowed sinc resample into `0x280`/`0x288`, which moves the pitch:
 
 ```
-for i in [0, count):                       # count = hop+lag (down) / hop (up)
+for i in [0, count):                       # reads from the start of the grain buffer on every pass
     c = int(i*ratio)
     for k in [c-12, c+12]:
         if k < 0: skip
@@ -411,7 +456,9 @@ for i in [0, count):                       # count = hop+lag (down) / hop (up)
 
 Both directions run the same code (`0x180643337` up, `0x180643a73` down).
 
-Stage 4, mix: once the accumulator holds a block, `out = (1-mix)*dry + mix*acc` against this call's dry buffers. The accumulator is `memmove`d down by the block length and zero-filled. The pass tail at `0x180643472` advances the source cursor by that pass's hop.
+Stage 4, mix: once the accumulator holds a block, `out = (1-mix)*dry + mix*acc` against this call's dry buffers. The accumulator is `memmove`d down by the block length and zero-filled.
+
+When a laser sweeps the amount (§6.3), the accumulator and grain buffer are cleared in the block after each laser segment ends.
 
 Implemented as `fx_dsp.fx_pitchshift`.
 
@@ -432,21 +479,61 @@ So `13, p1, p2, p3` is `mix%, semitones, speed`.
 
 Each parameter is used only when it differs from neutral by more than `FLT_EPSILON` (`|p2| > e` at `0x180632cf6`, `|p3 - 1| > e` at `0x180632db8`, `|p1 - 100| > e` at `0x180632e5b`). Otherwise the wrapper passes an empty `std::function`, meaning "leave alone". So `13, 100.00, 0.00, 1.00`, the most common id-13 row, does nothing. At mix 100 there's no mixing stage.
 
-The mixing stage (`0x18062ca80`, both the speed-1 loop and the second-render loop) advances one interleaved sample per pass but blends a whole frame of `channels` samples from that position, so in stereo every sample is blended twice. With mix fraction `m` the output is `(1 - m*m)*dry + m*m*wet`, not `(1-m)*dry + m*wet`: authored 60 plays as 36% wet, 72 as 52%. `fx_dsp.pitch_speed_wet` applies this.
+The mixing stage (`0x18062ca80`, both the speed-1 loop and the second-render loop) advances one interleaved sample per pass but blends a whole frame of `channels` samples from that position, so in stereo every sample is blended twice. With mix fraction `m` the output is `(1 - m*m)*dry + m*m*wet`, not `(1-m)*dry + m*wet`: authored 60 plays as 36% wet, 72 as 52%.
 
 Speed is a playback rate. `FUN_180784e10` advances a 16.16 position accumulator by `(int)(65536.0/speed + 0.5)` per input frame consumed: speed 2 eats two input frames per output frame, 0.5 eats half a frame, and `speed <= 0` freezes. Charts use 0, 0.5, 1 and 2. Pitch is `powf(2, semitones/12)` at `0x18062d92e`, unclamped (charts range over [-24, 24]).
 
-When speed isn't 1, the dry side of the mix isn't the dry track. `FUN_18062ca80` renders twice, once with both parameters and once with the same speed and a constant-0 pitch lambda (`0x1802be750`, at `0x18062cf79`), and mixes against the second render. At speed 1 the second pass is skipped (`0x18062ce2b`).
+When speed isn't 1, the dry side of the mix isn't the dry track. `FUN_18062ca80` renders twice, once with both parameters and once with the same speed and a constant-0 pitch lambda (`0x1802be750`, at `0x18062cf79`), and mixes against the second render. At speed 1 the second pass is skipped (`0x18062ce2b`), and the dry side is read from `start - start % 4`, so it lags the track by up to 3 samples.
 
 The input runs from the note's first frame to the end of the buffer, not the note's end (`0x18062cd2f`), so speed > 1 pulls audio from after the note. The output is `end - start + 1` frames, `memcpy`d back (`0x180633227`).
 
 The engine is PhaseGear, a third-party FFT phase vocoder (`BMSoundLib2017::PhaseGearDriverImpl`, ctor `0x180620010`, per-block driver `0x180620860`, plus `PhaseGearCore`, `PhaseGearSignalProc` and `PhaseGearLib::FFTHandler`). From `PhaseGearCore::Initialize` (`0x180784910`): frame size `1 << (log2(sampleRate) - 4)` = 2048, synthesis hop `frame >> 2` (4x overlap), and a ring buffer primed with `frame/2` zeros. Pitch and speed reach it via `0x180784600` (`core+0x38`) and `0x180784620` (`core+0x34`), gated by `core+0x30`. A formant section (`core+0x44..0x4c`) and a four-band section (`core+0x60`, stride `0x18`) exist, but this caller leaves them off.
 
-Implemented as `fx_dsp.fx_pitch_speed`, with a textbook phase vocoder at PhaseGear's frame and hop (identity phase locking, resample for pitch). Time and pitch mapping follow the contract, but the timbre differs because PhaseGear's internals aren't transcribed (§8).
+Per output hop of 512 samples:
+
+* The first frame is centred on the note's start. Each later one is centred `512/speed` samples further on. The analysis window is a sine.
+* Magnitudes are integers. A peak is a bin louder than the bin on each side. It owns those two bins, and every other bin stands alone.
+* A peak's frequency comes from its neighbours' magnitudes. Below bin 8 the phase advance since the last frame refines it, and above bin 100 the bin's own frequency is used. For peaks below bin 12, an owned bin goes its own way if its frequency is more than 0.55 bin from the peak's.
+* A peak's phase advances by `frequency * (512*pitch - input advance)`, half with the old frame's peaks and half with the new one's. Left and right share one phase.
+* Each peak's phase then snaps back to the input's, read at one time lag for the whole frame. The lag is up to 251 samples either way, and the one that best fits up to 8 of the loudest peaks in each channel wins.
+* Below about bin 200 (4.3 kHz) a peak keeps running instead, unless it grew by more than 1.6 times since the last frame (an attack) or is already close to the input.
+* Pitch is shifted by moving bins, split linearly between two bins below 10 kHz and rounded to one above.
+* Only the hop around the frame's centre is used, joined to the last one by a 96-sample half-cosine crossfade (`44100/459`) and divided by the analysis window.
+
+Sines, cosines and arctangents come from tables (4096-entry cosine, 512-entry arctangent, `255*|sin|` and `255*sin^2`), and phases are 32-bit fractions of a turn.
+
+Implemented as `fx_dsp.fx_pitch_speed`. PhaseGear's 32-bit overflow at peak magnitudes of 32768 and up isn't reproduced.
+
+### 4.12 Excerpt (id 14)
+
+Mixes a piece from elsewhere in the song over the note. The 2026-10-27 build has it and the older one doesn't. 18 charts of 9 songs define it.
+
+```
+14, wet, dry, flags, position, pan, freq, Q
+
+flags, decimal digits:
+  ones       unit of position: 0 = measure (28.75 is three quarters into measure 28), 1 = seconds
+  tens       1 = play backwards
+  hundreds   1 = use the dry field, clamp both to 0..200;  otherwise dry = 100 - wet, both 0..100
+  thousands  1 = low pass the piece, 2 = high pass it (freq, Q)
+position < 0 starts at the note itself
+```
+
+Pan is 0 to 1, with 0.5 leaving both channels alone:
+
+```
+pan <= 0.5:  L' = (pan + 0.5)*l + (0.5 - pan)*r     R' = 2*pan*r
+pan >  0.5:  L' = (2 - 2*pan)*l                     R' = (pan - 0.5)*l + (1.5 - pan)*r
+out = wet/100 * piece' + dry/100 * buffer
+```
+
+The sum wraps at 16 bits where every other effect clamps. Implemented as `fx_dsp.fx_excerpt`.
 
 ## 5. Chart to DSP conversion
 
-Wrappers convert chart values using the BPM at the effect's start (`60/BPM`, constant `0x18092e700`):
+Chart times become samples as `int(ms * 44.1f)`, with `ms` a 32-bit float, so the fraction is cut off. That holds for FX notes, lasers and AUTO TAB spans.
+
+Wrappers convert chart values using the BPM at the effect's start (`60/BPM`, constant `0x18092e700`). Gate, Flanger and Wobble read the BPM again every block:
 
 | effect | field | conversion | at |
 |---|---|---|---|
@@ -504,13 +591,24 @@ Laser positions are integers 0 to 127 in format 10 and floats 0 to 1 in later fo
 
 ### 5.4 Render order and overlapping holds
 
-The engine renders a chart's effects ahead of play: every FX-L hold, then every FX-R hold. Each hold reads the source track, not the other button's output. The second effect of a pair reads the first one's output.
+The engine renders the whole song into six buffers while it loads, then switches between them during play. Each starts from the boosted song. In order:
 
-Where the two buttons overlap, the later press is heard until it ends, then the other hold again if it's still down.
+1. FX-L holds
+2. FX-L holds, with the lasers that touch them
+3. FX-R holds
+4. FX-R holds, with the lasers that touch them
+5. lasers alone
+6. AUTO TAB spans, with the lasers that touch them
+
+Buffers 2 and 4 are copies of 1 and 3. A hold under a C4=6 laser is rendered again there with the sweep (§6.3), and each laser filter then reads what the holds wrote. The order is audible because the Flanger's LFO runs on through every render (§4.8).
+
+In a pair, the first effect reads the boosted song and the second reads the buffer so far. One hold never reads the other button's output.
+
+The buffer that plays follows what is held and whether a laser is live. Where both buttons are down, the later press is heard until it ends, then the other hold again if it's still down. FX-R wins if both went down together. During an AUTO TAB span its buffer plays whenever a laser is live.
 
 ## 6. Reference implementation
 
-`fx_dsp.py` implements §4.1 to 4.9 on 16-bit WAVs in the same float domain with the same clamps and block structure. It needs `numpy` (optionally `scipy`) and `ffmpeg` for `.s3v`.
+`fx_dsp.py` implements §4 on 16-bit WAVs in the same float domain with the same clamps and block structure. It needs `numpy` (optionally `scipy`) and `ffmpeg` for `.s3v`.
 
 ```bash
 python scripts/audio/fx_dsp.py in.wav out.wav --effect retrigger --params 95,2.0,1.0,4,0.85,0.15
@@ -538,33 +636,27 @@ device ParamEq (7.1)
   --no-duck          skip the music duck
   --duck-rate R      chase the duck at R gain/s (default: instant)
   --duck-hold        freeze the duck target between lasers
-  --peak-gain-scale  multiplies the resonant gain (default 0.8, engine 1.0)
-  --peak-max-gain    ceiling in dB (default 8, engine unclamped up to +15)
+  --peak-gain-scale  multiplies the resonant gain (default 1.0, the engine's value)
+  --peak-max-gain    ceiling in dB (default 15, the most the engine reaches)
 
 layered SE (6.1)
   --no-se            skip them
   --slam-index N     which virtical_shot sample a slam plays (0 or 1)
   --se-polyphonic    let overlapping slams sum instead of restarting one voice
-  --se-trim X        multiplier on header-derived SE gains (default 1.2, 7.2)
+  --se-trim X        multiplier on header-derived SE gains (default 1.0, 6.1.4)
   --slam-gain X      override the slam level, bypassing header and trim
   --se-gain X        the same for FX chip samples
 
 effect behaviour
-  --laser-mode M       chain | dry | add: how a laser combines with an FX hold (8.1)
   --no-grid-snap       start Retrigger at the note (5.2)
-  --wobble-persist     carry Wobble's LFO across notes (4.9)
-  --fx-chain-overlap   a second FX note reads what the first wrote (8.1)
-  --fx-order-rl        process FX-R before FX-L (8.1)
-  --laser-chain-overlap  let VOL-L and VOL-R stack (8.1)
   --no-auto-tab        skip #TRACK AUTO TAB spans (6.3)
   --no-param-assign-sweep  borrowed effects use authored parameters (6.3)
   --no-tapestop-ex     leave Tape Stop Ex dry (4.6b)
   --no-pitchshift      leave Pitch Shift dry (4.10)
   --no-pitch-speed     leave id 13 dry (4.11)
-  --tapestop-ex-floor X  the fitted floor (4.6b)
-  --tapestop-ex-3phase   the other renderer's phase model (9.3)
   --wobble-legacy-period read Wobble's C6 as a period (4.9)
-  --filter-max-resonance DB  resonance cap on LPF/HPF (4.1b)
+  --filter-max-resonance DB  resonance cap on LPF/HPF (4.1b, default 99, no cap)
+  --filter-resonance-scale X  scale that resonance in dB (4.1b)
   --mix-scale X        scale every effect's mix
   --no-stage-clip      keep float between stages (8.1)
 
@@ -703,9 +795,9 @@ File values are mostly multiples of `0x80` (0.5 dB steps). The gain lands on the
 
 Chips sit 7.83 dB below the slam, and the music is at unity. `virtical_shot[1]` and `general_sampler[1]` hold identical audio with different header gains, so the gain is per bank entry.
 
-Against the capture, the best-fit slam gain is about 2 dB above the header's (§7.2). Two loader results are untraced: the standalone `.s3v` loader keeps a second `powf` result at `[rsp+0x60]`, and the `.s3p` loader appends the gain to a `std::vector<float>` (`0x1805ced2c`).
+The current game plays chips at the header's level: in 13 charts recorded from it they fit 0.93 times the header gain. Recordings of older versions fit 1.3 times. Two loader results are untraced: the standalone `.s3v` loader keeps a second `powf` result at `[rsp+0x60]`, and the `.s3p` loader appends the gain to a `std::vector<float>` (`0x1805ced2c`).
 
-`load_s3p` returns each sample's header gain, and every SE mixes at `header_gain * --se-trim`. `--se-trim 1.0` plays what the files say, and `--slam-gain` and `--se-gain` bypass both.
+`load_sample_bank` returns each sample's header gain, and every SE mixes at `header_gain * --se-trim`. The default of 1.0 plays what the files say, 1.3 matches the older recordings, and `--slam-gain` and `--se-gain` bypass both.
 
 ### 6.2 Output stage: `CGainWithHardLimiter`
 
@@ -739,9 +831,20 @@ AUTO TAB is used in about a third of charts. PARAM ASSIGN has 24 rows in every c
   C0 timing   C1 length (cells)   C2 effect index, 2-INDEXED: pair = C2 - 2
 ```
 
-The sweep is `value = C2 + (C3 - C2) * clamp(laserValue, 0, 1)`, refreshed every 512 samples, with `param1` and `param2` chosen by chain position. The control source is a C4=6 laser.
+The sweep is `value = C2 + (C3 - C2) * level`, where `level` is the laser's knob from 0 to 1. It's read at the first sample of every 512-sample block, and `param1` and `param2` are chosen by chain position. The control source is a C4=6 laser.
 
-The effect is not restarted per block. `FUN_18062ef70` clips each laser node overlapping the span into a 0x2c-byte segment (sample range, knob/127 values, and a flag at +0x28 set when the node is C4=6), and if any segment is flagged the whole span goes through the animated dispatcher `0x180633360`. For Pitch & Speed (`0x1806371f0`), the swept parameter becomes a `std::function` of time handed to a single `ApplyPitchAndSpeed` render over the segments' extent. Its evaluator `0x180637cc0` returns `C2 + (C3 - C2) * v` inside a flagged segment and the authored value elsewhere. `render_chart.py` reproduces a swept **mix** exactly by rendering the effect once at mix 0 and once at mix 100 and blending them per 512-sample block, weighted by the effect's wet share (the mix fraction, or its square for Pitch & Speed, §4.11). Every effect is affine in that share except Flanger, whose feedback path is exact only where the mix holds still. A swept pitch is one render with the pitch ratio varying per sample. For any other parameter, each 512-sample block comes from a render of the whole span at that block's value (64 steps), so the effect's own clock runs on.
+`FUN_18062ef70` cuts each laser segment that overlaps the span to the span's edges, with its two knobs rounded to whole numbers and a flag set when it is C4=6. If any segment is flagged, the pair goes through the animated dispatcher `0x180633360`, over the stretch from the first segment's start to the last one's end. A segment overlaps when `start < spanEnd` and `end >= spanStart`, so a laser that ends on the exact sample a hold starts counts. In the older build the second test is `end > spanStart`.
+
+Block effects look the value up in the first segment whose end is at or after the block's first sample:
+
+* flagged segment: `C2 + (C3 - C2) * level`, with `level` interpolated between the segment's knobs
+* any other segment: the authored value
+* a gap between segments takes the next segment's first value
+* a segment that ends where the span starts decides the first block
+
+The effect is not restarted per block. Pitch & Speed (`0x1806371f0`) gets the swept parameter as a `std::function` of time and renders once. Its evaluator `0x180637cc0` returns the swept value inside a flagged segment and the authored value elsewhere, at every sample for mix and every hop for pitch and speed.
+
+`render_chart.py` follows this exactly for every Flanger parameter except the stage count, Pitch Shift's amount, all of Pitch & Speed, Retrigger's count and any effect's mix. For other parameters, each block comes from a render of the whole span at that block's value (64 steps), so the effect's own clock runs on.
 
 Example: the AUTO TAB row `021,03,00  96  8` selects pair 8-2=6. If that pair's assign row is `6, 3, 3.00, 0.50`, the sweep drives param 3 of a Flanger, its period, from 3.00 to 0.50 measures. Most AUTO TAB spans land on an unmodulated pair and run at their authored parameters.
 
