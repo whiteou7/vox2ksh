@@ -20,6 +20,9 @@ def read_sections(path):
         if stripped.split("//", 1)[0].strip() == "#END":
             current_tag = None
         elif stripped.startswith("#"):
+            # Inside a section the game reads a "#" line as a row and drops it.
+            if current_tag is not None:
+                continue
             current_tag = stripped
             sections.setdefault(current_tag, [])
         elif current_tag is not None and stripped:
