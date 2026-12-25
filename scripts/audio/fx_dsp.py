@@ -371,27 +371,35 @@ def fx_retrigger(L, R, mix, length_sec, feedback, count, gate, release, block=64
 DEFAULT_GATE_PATTERN = [32, 4] * 8          # the constant at 0x180933e50
 
 
-def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64, hard_binary=False):
+def per_block(value, count):
+    return np.broadcast_to(np.asarray(value, np.float64), count)
+
+
+def fx_gate(L, R, mix, steps, period_sec, pattern=None, block=64):
+    # period_sec may hold one value per block. The gain changes at most once in a block.
     m = mixof(mix)
     steps = int(clampf(int(steps), 1, 32))
-    period = clampf(float(period_sec), 0.1, 4.0) * SR
-    step_len = max(int(period) // steps, 1)
-
+    pat = pattern or DEFAULT_GATE_PATTERN
     n = L.size
-    t = np.arange(n) % int(period)
-    idx = t // step_len
-    idx = np.where(idx > 15, idx - 16, idx)
+    periods = per_block(period_sec, -(-n // block))
+    g = np.empty(n, np.float32)
 
-    if hard_binary:
-        g = (idx % 2 == 0).astype(np.float32)
-    else:
-        pat = np.array(pattern or DEFAULT_GATE_PATTERN, dtype=np.float64)
-        idx = np.clip(idx, 0, len(pat) - 1)
-        g = (pat[idx] * 0.0322).astype(np.float32)
+    def level(step):
+        return pat[min(step - 16 if step > 15 else step, len(pat) - 1)] * 0.0322
 
-    outL = (1.0 - m) * L + m * L * g
-    outR = (1.0 - m) * R + m * R * g
-    return outL.astype(np.float32), outR.astype(np.float32)
+    counter = 0
+    for period_sec, (i, j) in zip(periods, blocks(n, block)):
+        period = int(clampf(period_sec, 0.1, 4.0) * SR)
+        step_len = max(period // steps, 1)
+        after = counter + block
+        change = min(i + block - after % step_len, j)
+        g[i:change] = level(counter // step_len)
+        g[change:j] = level(after // step_len)
+        if counter // step_len == after // step_len:
+            g[i:j] = level(counter // step_len)
+        counter = after - period if after > period else after
+
+    return ((1.0 - m) * L + m * L * g).astype(np.float32), ((1.0 - m) * R + m * R * g).astype(np.float32)
 
 
 def fx_tapestop(L, R, mix, speed, dur_sec, block=64):

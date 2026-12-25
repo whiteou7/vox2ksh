@@ -348,8 +348,7 @@ class Render:
                                    block=block)
         if effect_id == 2:
             mix, steps, beats = params[:3]
-            return FX.fx_gate(left, right, mix, int(steps), beats * beat, block=block,
-                              hard_binary=args.gate_hard_binary)
+            return FX.fx_gate(left, right, mix, int(steps), beats * beat, block=block)
         if effect_id == 3:
             mix, delay_ms, measures, depth, stages = params[:5]
             measure = beat * tl.beats_per_measure_at(tick)
@@ -853,9 +852,6 @@ def build_arg_parser():
                          "rather than a rate in cycles per beat. The wrapper "
                          "takes its reciprocal, so this is the wrong model - it "
                          "exists to A/B the difference")
-    ap.add_argument("--gate-hard-binary", action="store_true",
-                    help="diagnostic: Gate as a plain 50%% duty cycle instead "
-                         "of the transcribed 16-entry pattern table (audio_engine.md 9.3)")
     ap.add_argument("--laser-easing", action="store_true",
                     help="diagnostic: apply the laser's C7 curve type to the "
                          "knob value, not just linear interpolation of "
