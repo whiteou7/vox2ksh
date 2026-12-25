@@ -375,11 +375,8 @@ class Render:
         if effect_id == 10 and not args.no_tapestop_ex:
             mix, speed, *beats = params[:5]
             duration, preroll, window = (b * beat for b in beats)
-            if args.tapestop_ex_3phase:
-                return FX.fx_tapestop_ex_3phase(left, right, mix, speed, duration, preroll, window,
-                                                block=block, lookahead=lookahead)
             return FX.fx_tapestop_ex(left, right, mix, speed, duration, preroll, window, block=block,
-                                     lookahead=lookahead, floor=args.tapestop_ex_floor)
+                                     lookahead=lookahead)
         if effect_id == 11:
             return FX.fx_laser_lpf(left, right, *params[:4], block=block, **resonance)
         if effect_id == 12:
@@ -841,12 +838,6 @@ def build_arg_parser():
                          "instead of at the previous grid boundary. The engine "
                          "snaps (FUN_18062e310), so this is the wrong model - it "
                          "exists to A/B the difference. See audio_engine.md 5.2")
-    ap.add_argument("--tapestop-ex-floor", type=float, default=FX.TAPESTOP_EX_FLOOR,
-                    help="level Tape Stop Ex's envelope ramps up FROM, 0..1 "
-                         "(default %(default)g). The engine keeps this in a "
-                         "struct field nothing was traced to, so it is the one "
-                         "fitted number in that effect rather than a "
-                         "transcribed one - see audio_engine.md 4.6b")
     ap.add_argument("--wobble-legacy-period", action="store_true",
                     help="diagnostic: treat Wobble's C6 as a period in beats "
                          "rather than a rate in cycles per beat. The wrapper "
@@ -856,10 +847,6 @@ def build_arg_parser():
                     help="diagnostic: apply the laser's C7 curve type to the "
                          "knob value, not just linear interpolation of "
                          "position (audio_engine.md 9.3)")
-    ap.add_argument("--tapestop-ex-3phase", action="store_true",
-                    help="diagnostic: model Tape Stop Ex as attack/hold/release "
-                         "instead of this project's preroll/spin-up "
-                         "(audio_engine.md 9.3)")
     ap.add_argument("--no-param-assign-sweep", action="store_true",
                     help="skip #TAB PARAM ASSIGN INFO's laser-driven parameter "
                          "sweep on #TRACK AUTO TAB spans (a C4=6 laser drives "

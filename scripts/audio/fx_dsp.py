@@ -431,158 +431,51 @@ def fx_tapestop(L, R, mix, speed, dur_sec, block=64):
     return tuple(out)
 
 
-TAPESTOP_EX_FLOOR = 0.5
-
-
-def fx_tapestop_ex(L, R, mix, speed, dur_sec, preroll_sec, window_sec,
-                   floor=None, block=64, lookahead=None):
+def fx_tapestop_ex(L, R, mix, speed, dur_sec, preroll_sec, window_sec, block=64, lookahead=None):
+    # Winds down over dur, stays silent until preroll, then spins back up to the live track over window.
     m = mixof(mix)
     speed = clampf(float(speed), 1.0, 10.0)
+    dur = clampf(float(dur_sec), 0.1, 2.0) * SR
     window = clampf(float(window_sec), 0.1, 2.0) * SR
     preroll = int(max(float(preroll_sec), 0.0) * SR)
-    floor = TAPESTOP_EX_FLOOR if floor is None else float(floor)
-
     n = L.size
-    outL, outR = L.copy(), R.copy()
-    if window <= 0.0 or n <= 0:
-        return outL, outR
+    full_left, full_right, at = lookahead or (L, R, 0)
 
-    frac, total = 0.0, 0
-    i = 0
-    while i < window:
-        if frac < 1.0:
-            total += 1
-            frac += (i * speed) / window + 1.0
-        frac -= 1.0
-        i += 1
+    # Each phase is chosen once per block, from the position at the block's end.
+    down = min(n, max(math.ceil(min(dur, preroll) / block) - 1, 0) * block)
+    silent = min(n, max(preroll // block * block, down))
+    up = min(n, int((preroll + window) // block) * block)
 
-    rec_l = rec_r = None
-    base = 0
-    frac, phase, written = 0.0, 0, 0
+    down_index = np.minimum(_tape_index(down, 0, dur, speed), n - 1)
+    down_env = 1.0 - np.arange(down) / dur
+    floor = float(down_env[-1]) if down else 0.0
 
-    for i0, i1 in blocks(n, block):
-        pos = i1
-        if pos <= preroll:
-            continue
-        if pos > preroll + window:
-            outL[i0:i1] = (1.0 - m) * L[i0:i1]
-            outR[i0:i1] = (1.0 - m) * R[i0:i1]
-            continue
+    steps, phase = 0, 0.0
+    for i in range(math.ceil(window)):
+        if phase < 1.0:
+            steps += 1
+            phase += i * speed / window + 1.0
+        phase -= 1.0
+    up_index = np.empty(max(up - silent, 0), np.int64)
+    position = 0
+    for i in range(up_index.size):
+        if i and i % block == 0:
+            phase = 0.0
+        if phase < 1.0:
+            position += 1
+            phase = max((window - i) * speed / window + 1.0 + phase, 1.0)
+        phase -= 1.0
+        up_index[i] = int(window) - steps + position
+    up_env = np.minimum(np.arange(up_index.size) / window * (1.0 - floor) + floor, 1.0)
 
-        if rec_l is None:
-            cap = int(window) + 1
-            if lookahead is not None:
-                fl, fr, off = lookahead
-                a = off + i0
-                rec_l = fl[a:a + cap].copy()
-                rec_r = fr[a:a + cap].copy()
-            else:
-                rec_l = L[i0:i0 + cap].copy()
-                rec_r = R[i0:i0 + cap].copy()
-            base = int(window) - total
-
-        for i in range(i0, i1):
-            env = (written / window) * (1.0 - floor) + floor
-            if env > 1.0:
-                env = 1.0
-            if frac < 1.0:
-                phase += 1
-                frac += (window - written) * speed / window + 1.0
-                if frac <= 1.0:
-                    frac = 1.0
-            frac -= 1.0
-            s = base + phase
-            if s < 0:
-                s = 0
-            elif s >= rec_l.size:
-                s = rec_l.size - 1
-            outL[i] = (1.0 - m) * L[i] + m * env * rec_l[s]
-            outR[i] = (1.0 - m) * R[i] + m * env * rec_r[s]
-            written += 1
-
-    return outL, outR
-
-
-def fx_tapestop_ex_3phase(L, R, mix, speed, dur_sec, preroll_sec, window_sec,
-                          block=1024, lookahead=None):
-    m = mixof(mix)
-    dry = 1.0 - m
-    speed = clampf(float(speed), 1.0, 10.0)
-    attack_n = max(1, int(clampf(float(dur_sec), 0.1, 2.0) * SR))
-    hold_n = max(0, int(max(float(preroll_sec), 0.0) * SR))
-    release_n = max(1, int(clampf(float(window_sec), 0.1, 2.0) * SR))
-
-    n = L.size
-    outL, outR = L.copy(), R.copy()
-    if n <= 0:
-        return outL, outR
-
-    ae = min(min(attack_n, hold_n), n)
-    if ae > 0:
-        cacheL, cacheR = L[:ae].copy(), R[:ae].copy()
-        idxs = np.empty(ae, dtype=np.int64)
-        read_index, phase = 0, 0.0
-        for i in range(ae):
-            if phase < 1.0:
-                ri = read_index
-                read_index += 1
-                phase += 1.0 + ri * speed / attack_n
-            idxs[i] = min(read_index - 1, ae - 1)
-            phase -= 1.0
-        gains = 1.0 - np.arange(ae, dtype=np.float64) / attack_n
-        idxs = np.clip(idxs, 0, ae - 1)
-        outL[:ae] = cacheL[idxs] * (m * gains) + L[:ae] * dry
-        outR[:ae] = cacheR[idxs] * (m * gains) + R[:ae] * dry
-
-    he = min(hold_n, n)
-    if he > ae:
-        outL[ae:he] = L[ae:he] * dry
-        outR[ae:he] = R[ae:he] * dry
-
-    rs = max(hold_n, he)
-    re_ = min(hold_n + release_n, n)
-    if re_ > rs:
-        if lookahead is not None:
-            fullL, fullR, off = lookahead
-            a = off + rs
-            relL, relR = np.zeros(release_n), np.zeros(release_n)
-            avail = min(release_n, fullL.size - a)
-            if avail > 0:
-                relL[:avail], relR[:avail] = fullL[a:a + avail], fullR[a:a + avail]
-        else:
-            relL, relR = np.zeros(release_n), np.zeros(release_n)
-            avail = min(release_n, n - rs)
-            if avail > 0:
-                relL[:avail], relR[:avail] = L[rs:rs + avail], R[rs:rs + avail]
-
-        step_count, ph = 0, 0.0
-        for s in range(release_n):
-            if ph < 1.0:
-                step_count += 1
-                ph += 1.0 + s * speed / release_n
-            ph -= 1.0
-
-        attack_gain_end = (1.0 - ae / attack_n) if attack_n else 1.0
-        m_rel = re_ - rs
-        idxs2 = np.empty(m_rel, dtype=np.int64)
-        read_index2, phase2 = 0, 0.0
-        for i in range(m_rel):
-            if phase2 < 1.0:
-                read_index2 += 1
-                phase2 = max(phase2 + 1.0 + (release_n - i) * speed / release_n, 1.0)
-            ridx = read_index2 + release_n - step_count
-            idxs2[i] = max(0, min(ridx, release_n - 1))
-            phase2 -= 1.0
-        elapsed = np.arange(m_rel, dtype=np.float64)
-        rel_gain = np.minimum(attack_gain_end + (elapsed / release_n) * (1.0 - attack_gain_end), 1.0)
-        outL[rs:re_] = relL[idxs2] * (m * rel_gain) + L[rs:re_] * dry
-        outR[rs:re_] = relR[idxs2] * (m * rel_gain) + R[rs:re_] * dry
-
-    if re_ < n:
-        outL[re_:] = L[re_:]
-        outR[re_:] = R[re_:]
-
-    return outL.astype(np.float32), outR.astype(np.float32)
+    out = []
+    for x, full in ((L, full_left), (R, full_right)):
+        y = x.astype(np.float64)
+        y[:max(silent, up)] *= 1.0 - m
+        y[:down] += m * down_env * x[down_index]
+        y[silent:silent + up_index.size] += m * up_env * full[np.clip(at + silent + up_index, 0, full.size - 1)]
+        out.append(y.astype(np.float32))
+    return tuple(out)
 
 
 def fx_sidechain(L, R, mix, period_sec, attack, hold, release, block=64):
