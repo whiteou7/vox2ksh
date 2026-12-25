@@ -702,7 +702,7 @@ each entry: 'S3V0', u32 headerSize, ... , then an ASF/WMA stream at +headerSize
 | idx | name | dur | attack | role |
 |---|---|---|---|---|
 | 0 | `fs00_virtical_se01` | 1.78 s | 228 ms | laser slam (played from bank `0xd`, 6.1.1) |
-| 1 | `fs01_virtical_se02` | 3.03 s | 1.1 ms | also a laser sound; trigger unknown |
+| 1 | `fs01_virtical_se02` | 3.03 s | 1.1 ms | also a laser sound, not played by slams |
 | 2 to 14 | `fs02_shot01` to `fs14_shot13` | 0.40 to 6.15 s | 1 to 30 ms | FX chip hits |
 
 On a chip, the FX note's C2 is a `general_sampler` index (on a hold the same column is effect + 2). 0 and 255 are silent, and nearly all chips are 0. The names are in `vox_format.md` under `#TRACK2`/`#TRACK7`.
@@ -735,7 +735,9 @@ Drained later in the same call once `entry.due < now`:
 FUN_1805c6ec0(snd, 0xd, entry.index, 0);   // bank 0xd = ver5/virtical_shot
 ```
 
-Bank `0xd` is `/data/sound/ver5/virtical_shot.s3p`, whose two entries hold the same audio as `general_sampler`'s first two. The sample index comes from `event+0x08`, set by whatever builds kind-6 events upstream of `Game::GameAudio`; that producer is untraced (§8). Every measured chart uses index 0. `render_chart.py` plays `general_sampler[0]`, and `--slam-index 1` selects the other.
+Bank `0xd` is `/data/sound/ver5/virtical_shot.s3p`, whose two entries hold the same audio as `general_sampler`'s first two. The sample index comes from `event+0x08`, and the code that builds the event always writes 0 there (2026-10-27: `0x1804a2810`, the write is at `0x1804a28f6`). `render_chart.py` plays `general_sampler[0]`, and `--slam-index 1` selects the other.
+
+Both sounds come out a little after their note, because the game checks for them once per frame. On average it's 7 ms for a slam and 11 ms for a chip, give or take 3.5 ms, and `render_chart.py` uses those averages.
 
 Bank table, from `FUN_1805c5960`:
 
