@@ -177,9 +177,22 @@ Each laser's knob comes from its position (0 left, 1 right) and its audio mode, 
 | 1 inverted | 1 - pos | pos |
 | 2 off | 0 | 0 |
 
-When both lasers are live, the one with the larger knob drives, with its own effect (C4). The other isn't heard. The same knob drives the peak filter (§7) and the TAB PARAM ASSIGN sweep.
+The engine merges the two lasers into one before it renders (2026-10-27: `0x1803016f0`, `0x1803020f0`, `0x1803022f0`):
 
-The peak filter gets its knob through a queue, 80 ms late. A laser with its own effect (C4 other than 0) silences the filter at once, and when it reaches the front of the queue it empties the queue, taking the values behind it along.
+* Each laser is a list of straight pieces in chart ticks. A piece that continues the one before it at the same slope, with the same effect (C4), joins it.
+* Where only one laser is live, it plays with its own effect, wherever its knob is.
+* Where both are live, the one with the larger knob plays, with its own effect. The other isn't heard. If the knobs cross, the change is at the whole tick before the crossing. VOL-L wins a tie.
+* The knobs at the ends of each resulting piece are rounded to whole numbers, and the effects interpolate between them.
+
+The older build steps through the chart tick by tick instead, and keeps the previous laser while both knobs are 0.
+
+The merged laser also drives the TAB PARAM ASSIGN sweep (§6.3).
+
+The peak filter (C4 = 0) runs live during play, not in the engine's blocks:
+
+* It takes the larger of the two knobs, 80 ms late through a queue, and applies it on the next frame. `render_chart.py` uses 81 ms and updates it every 128 samples.
+* A laser with its own effect silences the filter at once. When that laser reaches the front of the queue it empties the queue, taking the values behind it along. With two lasers live, the one that started last decides, VOL-R if they started together.
+* Its output is clipped to 16 bits before the music duck lowers it.
 
 Laser Bit Crusher (`0x180630a20`) ignores the chart rate once the knob moves: `rate = int(clamp(v/127, 0, 1) * 29.0 + 1.0)`, 1 to 30. In a block where the segment has both knobs at 0, the last rate used holds, and that's the chart's own rate until the knob has moved. It leaves the first block of a run dry.
 
