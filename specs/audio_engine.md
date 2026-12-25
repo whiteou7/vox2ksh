@@ -848,12 +848,25 @@ The sweep is `value = C2 + (C3 - C2) * level`, where `level` is the laser's knob
 
 `FUN_18062ef70` cuts each laser segment that overlaps the span to the span's edges, with its two knobs rounded to whole numbers and a flag set when it is C4=6. If any segment is flagged, the pair goes through the animated dispatcher `0x180633360`, over the stretch from the first segment's start to the last one's end. A segment overlaps when `start < spanEnd` and `end >= spanStart`, so a laser that ends on the exact sample a hold starts counts. In the older build the second test is `end > spanStart`.
 
+A laser filter over a hold starts at the first merged laser piece (§4.2) that touches the hold, not at the start of the laser.
+
 Block effects look the value up in the first segment whose end is at or after the block's first sample:
 
 * flagged segment: `C2 + (C3 - C2) * level`, with `level` interpolated between the segment's knobs
 * any other segment: the authored value
 * a gap between segments takes the next segment's first value
 * a segment that ends where the span starts decides the first block
+
+Most parameters move in a straight line from C2 to C3. The others:
+
+| parameter | how it moves |
+|---|---|
+| Wobble's two frequencies, low pass and high pass cutoff | evenly in pitch: `C2 * (C3/C2) ** level` |
+| Retrigger and Echo count, Gate steps, Bit Crusher rate | straight, rounded to a whole number |
+| lengths and periods of Retrigger, Echo, Gate, Side Chain and Tape Stop Ex | straight, with C2 and C3 in seconds, not beats |
+| Wobble rate | straight, as a period in seconds |
+
+Low pass and high pass number their parameters 1 mix, 2 cutoff, 3 Q here, and the low pass sweeps backwards, from C3 to C2. A swept Bit Crusher leaves its first 512 samples dry.
 
 The effect is not restarted per block. Pitch & Speed (`0x1806371f0`) gets the swept parameter as a `std::function` of time and renders once. Its evaluator `0x180637cc0` returns the swept value inside a flagged segment and the authored value elsewhere, at every sample for mix and every hop for pitch and speed.
 
