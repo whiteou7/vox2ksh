@@ -34,6 +34,10 @@ CHIP_SAMPLE_NAMES = {
 }
 
 PEAK_DELAY = 0.08
+# Hit sounds play this many samples after their note. The chart runs behind the song in the game, and events wait for
+# the next frame, so these are averages.
+SLAM_DELAY = int(0.007 * SR)
+CHIP_DELAY = int(0.011 * SR)
 # Every effect reads the song 1.2 times louder, clipped to 16 bits.
 SOURCE_BOOST = 1.2
 # An FX hold with this effect plays the song's _fx.s3v track instead of an effect.
@@ -746,7 +750,7 @@ class Render:
 
         slam_onsets = []
         for points in self.chart.laser:
-            slam_onsets += [sample_index(tl, before.tick) for before, after in zip(points, points[1:])
+            slam_onsets += [sample_index(tl, before.tick) + SLAM_DELAY for before, after in zip(points, points[1:])
                             if before.tick == after.tick and abs(before.pos - after.pos) > 1e-6
                             and before.node_type != 2]
         slam_onsets = sorted({o for o in slam_onsets if 0 <= o < n})
@@ -759,7 +763,7 @@ class Render:
                 idx = note.c2
                 if note.length != 0 or not (1 <= idx <= 14) or idx >= len(bank):
                     continue
-                onset = sample_index(tl, note.tick)
+                onset = sample_index(tl, note.tick) + CHIP_DELAY
                 if 0 <= onset < n:
                     chips[idx].append(onset)
                     counts["FX chip %d %s (%s) @ %.4f"
