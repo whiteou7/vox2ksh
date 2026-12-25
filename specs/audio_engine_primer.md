@@ -94,15 +94,15 @@ In videos of the current game, the chips play at the level in the file header. R
 
 Laser nodes carry an effect number: `1` to `5` pick a defined effect, `6` means none, and `0` means peak filter, the default (870 of 894 left-laser nodes on the test song). The peak filter doesn't go through the effect engine; it uses a DirectSound parametric EQ (centre frequency, bandwidth, gain).
 
-It's driven from the gameplay-event code. Each frame it takes the farther-along of the two knobs (the right one mirrored; format 13 charts can also invert a laser or switch it off, see `vox_format.md` C8) and remembers it. 80 ms later it maps that value, scaled to 0..127, through:
+It's driven from the gameplay-event code. Each frame of play it takes the farther-along of the two knobs (the right one mirrored; format 13 charts can also invert a laser or switch it off, see `vox_format.md` C8) and remembers it. On the first frame after 80 ms it maps that value, scaled to 0..127, through:
 
 * a 128-entry hand-drawn frequency table (0, 6, 12, ... up to 10800 Hz), clamped to 80..16000 Hz;
 * bandwidth and gain from straight-line rules on the frequency, up to +15 dB;
 * zero gain below knob value 4.
 
-The same code lowers the music to about 0.57 at the extreme, sliding about a third of the way per second, to offset the boost. Finding the frequency table's data was what located all this.
+The same code lowers the music to about 0.57 at the extreme, at once, to offset the boost. The EQ's output is clipped at full scale first. Finding the frequency table's data was what located all this.
 
-Checked against the recording: the best delay is exactly 80 ms, forcing the EQ onto lasers that have their own effect makes it worse, and removing the music duck costs accuracy. An earlier fit from the recording alone got +4 dB where the real value is +15 dB, and missed the delay, dead zone and duck.
+Checked against recordings: the best delay is about 81 ms, forcing the EQ onto lasers that have their own effect makes it worse, and removing the music duck costs accuracy. An earlier fit from the recording alone got +4 dB where the real value is +15 dB, and missed the delay, dead zone and duck.
 
 ## Measurement
 
@@ -147,5 +147,5 @@ Needs `numpy` (`scipy` optional, faster) and ffmpeg. `-d` is `1n`, `2a`, `3e`, `
 ## Limits
 
 * Perfect play is assumed. The real game only applies an effect while the button is held.
-* Tempo changes in the middle of a held note only affect Gate, Flanger and Wobble.
-* What picks the slam sound in the game hasn't been found. Every chart measured uses the first one.
+* The game checks for slam and chip sounds once per frame, so they come a few milliseconds late, by a different amount each time. The render uses the average: 7 ms for slams, 11 ms for chips.
+* When a chart starts FX-L and FX-R together, the game plays whichever the player pressed later. The render plays FX-R.
