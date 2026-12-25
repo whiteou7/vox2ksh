@@ -35,7 +35,8 @@ CHIP_SAMPLE_NAMES = {
     13: 'male "yeah"', 14: "fireworks",
 }
 
-PEAK_DELAY = 0.08
+# The game holds each knob value for 80 ms and applies it on the next frame.
+PEAK_DELAY = 0.081
 # The laser EQ and the duck run live, outside the engine's blocks. They're updated every this many samples.
 LIVE_BLOCK = 128
 # Hit sounds play this many samples after their note. The chart runs behind the song in the game, and events wait for
@@ -985,7 +986,7 @@ def build_arg_parser():
                          "of older versions sit nearer 1.3, see specs/audio_engine.md 6.1.4)")
     ap.add_argument("--peak-delay", type=float, default=PEAK_DELAY,
                     help="seconds the knob value lags before it reaches the device "
-                         "ParamEq (default %g, the engine's queue threshold)"
+                         "ParamEq (default %g: the engine's 80 ms queue, then the next frame)"
                          % PEAK_DELAY)
     ap.add_argument("--duck-rate", type=float, default=None,
                     help="diagnostic: chase the music-voice duck at this many gain "
