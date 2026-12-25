@@ -634,19 +634,26 @@ class Render:
             self.left[chosen], self.right[chosen] = version[0][chosen], version[1][chosen]
 
     def paramq_knob(self):
+        # Knob values wait in a queue. A laser with its own effect silences the EQ at once, and empties the
+        # queue when it gets to the front, taking the values queued behind it.
         args = self.args
-        knob = self.laser_knob.copy()
+        delay = int(round(args.peak_delay * SR))
+        live = self.laser_active.copy()
+        silent = np.zeros(self.n, bool)
         for run in [] if args.peak_always else tab_runs(self.laser_pieces):
+            start, stop = run[0].start, run[-1].stop
             if run[0].tab_index != 0:
-                knob[run[0].start:run[-1].stop] = 0.0
-        delay_samples = int(round(args.peak_delay * SR))
-        if delay_samples > 0:
-            knob = np.concatenate([np.zeros(delay_samples, np.float32), knob[:-delay_samples]])
+                silent[start:stop] = True
+                ahead = np.flatnonzero(live[max(0, start - delay):start])
+                emptied = max(0, start - delay) + int(ahead[-1]) + delay if ahead.size else stop
+                live[start:max(stop, emptied)] = False
+        knob = np.concatenate([np.zeros(delay, np.float32), self.laser_knob * live])[:self.n]
+        knob[silent] = 0.0
         return knob
 
     def apply_music_duck(self, knob):
         args = self.args
-        per_block = knob[::args.block].astype(np.int32)
+        per_block = self.knob_per_block(knob).astype(np.int32)
         step = np.inf if args.duck_rate is None else args.duck_rate * args.block / float(SR)
         gains = np.empty(per_block.size, np.float64)
         gain = 1.0
@@ -660,12 +667,9 @@ class Render:
         self.right *= envelope
 
     def knob_per_block(self, knob):
+        # Read mid-block, so holding the value for a block adds no lag to the delay.
         block = self.args.block
-        block_count = (self.n + block - 1) // block
-        sampled = knob[::block][:block_count]
-        if sampled.size < block_count:
-            sampled = np.concatenate([sampled, np.zeros(block_count - sampled.size, np.float32)])
-        return sampled
+        return knob[np.minimum(np.arange(0, self.n, block) + block // 2, self.n - 1)]
 
     def _print_paramq_activity(self, knob_per_block):
         block = self.args.block
