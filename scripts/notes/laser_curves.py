@@ -3,6 +3,7 @@
 """
 
 import math
+from statistics import multimode
 
 KSH_STEPS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno"
 N_STEPS = len(KSH_STEPS) - 1
@@ -417,7 +418,8 @@ def build_runs(laser_points, tl, min_gap_frac=24, slam_gap_frac=SLAM_GAP_FRAC, c
     out = []
     run_groups = [g for g in _split_into_runs(laser_points) if g]
     for gi, run_pts in enumerate(run_groups):
-        width = run_pts[0].width
+        # The game goes by the section's most common width, the wide one in a tie.
+        width = max(multimode(p.width for p in run_pts))
         segments = _split_at_slams(run_pts)
 
         next_true_start = run_groups[gi + 1][0].tick if gi + 1 < len(run_groups) else None
