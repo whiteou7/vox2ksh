@@ -435,9 +435,15 @@ RADI_TO_ZOOM_BOTTOM = -2.7
 def compute_zoom_events(chart, rotx_scale=ROTX_TO_ZOOM_TOP, radi_scale=RADI_TO_ZOOM_BOTTOM):
     def zoom_track(segs, key, scale):
         points = []
+        previous = None
         for seg in segs:
-            points.append((seg.tick, int(round(scale * seg.start))))
+            start = seg.start
+            if seg.c2 != 2 and previous is not None:
+                progress = min(1.0, (seg.tick - previous.tick) / previous.length) if previous.length else 1.0
+                start = previous_start + (previous.end - previous_start) * progress
+            points.append((seg.tick, int(round(scale * start))))
             points.append((seg.end_tick, int(round(scale * seg.end))))
+            previous, previous_start = seg, start
         for (tick, val) in _collapse_equal_runs(_separate_same_tick_values(points)):
             yield (tick, "%s=%d" % (key, val))
 

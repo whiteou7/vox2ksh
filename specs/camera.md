@@ -17,7 +17,7 @@ C0=timing  C1=control-type  C2=2 (start from C4; any other value starts from the
 * `CAM_RotX` maps positively to `zoom_top`. `CAM_Radi` maps negatively to `zoom_bottom`.
 * The chart's `Realize` rows turn both values into a real angle and distance through a parabola (`vox_format.md`). The converter scales the real values: `ROTX_TO_ZOOM_TOP = 630.0` per radian and `RADI_TO_ZOOM_BOTTOM = -2.7` per distance unit, both fitted to the hand-made charts.
 * Both scales also hold up against the two games' cameras. A lane the game shows face-on (90 degrees) is face-on in KSM at a `zoom_top` between 504 and 559, and the scale gives 536. Zooming out, the scale shrinks the judgement line about as much as the game does. Zooming in, KSM moves the lane 2.5 times less per unit, so the lane grows less than in the game. The hand-made charts use the same scale both ways.
-* Rows whose C2 isn't 2 start from the current position in the game. The converter starts them from C4. Only the two tutorial charts have such rows.
+* Rows whose C2 isn't 2 start from the current position. Only the two tutorial charts have such rows.
 
 ## Tilt
 
