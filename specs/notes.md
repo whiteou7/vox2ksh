@@ -6,10 +6,17 @@ This covers BT, FX and laser notes, plus the BPM and time signatures that set up
 
 Each measure picks its own line count as the gcd over its events. The chart is first read onto gcd(`#BEAT RESOLUTION`, 240) ticks per beat, USC's own grid, so 48- and 240-resolution charts lose nothing and finer ones round each event to the nearest USC tick. BT: `1` is a chip, `2` a hold. FX: `2` is a chip, `1` a hold. The chart ends at the last real event, not at `#END POSITION`, which often runs well past the last note.
 
+## Measures and scrolling
+
+* A measure whose bar line `BAROFF` hides joins the one before it, so ksh draws no line there either. Joined measures stop at 50 quarter notes, the longest in the hand-made v1 charts, and continue as a new measure.
+* A `#BPM INFO` pause and a `ManualSpeed` of 0 become `stop=`: the notes stand still for that length while the song plays on.
+* KSM v1 has no scroll speed, so `ConstantScroll` and every other `ManualSpeed` value stay unconverted. The notes keep their place on the beat. KSH v2's `scroll_speed` could carry them.
+
 ## Lasers
 
 Vox lasers are pre-sampled curves, sometimes as fine as 1/64 of a measure. ksh v1 can only join points with `:` or a slam, so each curve is thinned in two steps: Douglas-Peucker, then a minimum-spacing pass. All of it lives in `laser_curves.py`.
 
+* Steps of up to two units of the 0 to 127 scale are held flat where the game holds them (`vox_format.md`). The audio renderer's filters still follow the written position.
 * Width: the vox wide flag becomes `laserrange_l`/`laserrange_r=2x`. A section has one width, the value most of its points carry, wide in a tie.
 * Continuity: two non-slam points can never sit closer than a 24th note, or ksh reads them as a slam (its cutoff is 1/32). The limit is a note value, not a fraction of the measure.
 * Real same-tick slams are kept. By default the slam ends `SLAM_GAP_FRAC` (a 32nd note) after it starts, as in hand charts (`--no-slam-gap` turns this off). In a dense chain with less room, the end backs off to one tick before the collision.
