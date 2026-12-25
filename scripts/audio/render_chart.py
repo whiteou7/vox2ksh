@@ -150,8 +150,8 @@ def laser_segments(points, mirror):
         return knob_position(position, mirror, mode) * KNOB_MAX
     chains = itertools.accumulate(points, lambda tick, point: point.tick if point.node_type == 1 else tick, initial=0)
     next(chains)
-    return [LaserSegment(current.tick, following.tick, knob(current.pos, current.audio_mode),
-                knob(following.pos, current.audio_mode),
+    return [LaserSegment(current.tick, following.tick, knob(current.written_pos, current.audio_mode),
+                knob(following.written_pos, current.audio_mode),
                 current.effect, current.curve_type, chain_tick)
             for current, following, chain_tick in zip(points, points[1:], chains) if current.node_type != 2]
 

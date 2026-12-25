@@ -168,6 +168,7 @@ class LaserPoint:
     roll_length: int
     cells_per_chain: int
     audio_mode: int = 0
+    written_pos: float = 0.0  # the sound filters follow this one, notes and tilt follow pos
 
 
 @dataclass(slots=True, eq=False)
@@ -197,6 +198,21 @@ def parse_button_track(sections, tl, tag):
     return out
 
 
+SMALL_LASER_STEP = 0.02068504
+
+
+def _hold_small_steps(points, version, cell_div):
+    """The game draws and judges a step this small as no movement: the point stays where the last moving point was."""
+    held = previous = None
+    for point in points:
+        if previous is not None and point.node_type != 1:
+            far_apart = (point.tick - previous.tick) * cell_div > 3
+            if ((version < 12 or (point.curve_type == previous.curve_type == 0 and far_apart))
+                    and abs(point.written_pos - held) <= SMALL_LASER_STEP):
+                point.pos = held
+        held, previous = point.pos, point
+
+
 def parse_laser_track(sections, tl, tag, version):
     out = []
     for line in sections.get(tag, []):
@@ -217,8 +233,9 @@ def parse_laser_track(sections, tl, tag, version):
             tick=tl.tick_of_position(fields[0]), pos=pos, node_type=int(fields[2]), roll_type=int(fields[3]),
             effect=int(fields[4]), width=int(fields[5]), curve_type=column(7) or 0,
             roll_length=column(8 + shift) or 0, cells_per_chain=column(9 + shift),
-            audio_mode=(column(8) or 0) if shift else 0))
+            audio_mode=(column(8) or 0) if shift else 0, written_pos=pos))
     out.sort(key=lambda p: p.tick)
+    _hold_small_steps(out, version, tl.cell_div)
     return out
 
 
