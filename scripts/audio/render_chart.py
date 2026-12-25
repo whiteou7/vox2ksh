@@ -51,6 +51,10 @@ GRID_LOCKED = {1}
 PARAM_SWEEP_EFFECT = 6
 # (effect id, parameter) pairs a laser sweeps in whole steps.
 WHOLE_SWEEPS = {(1, 1), (8, 1), (2, 2), (7, 2)}
+# Pairs whose bounds are seconds, not beats. Wobble's rate (6, 6) becomes a period in seconds.
+SECONDS_SWEEPS = {(1, 3), (8, 3), (2, 3), (5, 2), (10, 3), (10, 4), (10, 5)}
+# Pairs that move evenly in pitch: Wobble's two frequencies.
+EXPONENTIAL_SWEEPS = {(6, 4), (6, 5)}
 # Index of the mix in an FX-button effect's parameters (row minus its id column); 0 unless listed.
 MIX_PARAM = {1: 1, 8: 1, 6: 2}
 # Laser positions run 0..1; the engine's knob runs 0..127.
@@ -559,9 +563,16 @@ class Render:
         every = 1 if effect_id == 13 and param_index == 1 else block
         live, level = sweep_levels(pieces, np.arange(first, first + left.size, every), closed=effect_id != 13)
         sweep = effect_id, param_index
+        beat = self.beat_seconds(start)
 
         def swept_value(level):
+            if sweep in EXPONENTIAL_SWEEPS and min(low, high) > 0.0:
+                return low * (high / low) ** level
             value = low + (high - low) * level
+            if sweep in SECONDS_SWEEPS:
+                return value / beat
+            if sweep == (6, 6):
+                return beat / np.maximum(value, 1e-6)
             return np.floor(value + 0.5) if sweep in WHOLE_SWEEPS else value
 
         values = np.where(live, swept_value(level), effect[param_index])
