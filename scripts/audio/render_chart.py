@@ -368,9 +368,7 @@ class Render:
             return FX.fx_wobble(left, right, mix, int(filter_type), int(wave_type), freq_a, freq_b, period, q,
                                 block=block, state=self.wobble_state)
         if effect_id == 7:
-            mix, rate = params[:2]
-            return FX.fx_bitcrush(left, right, mix, int(rate), block=block,
-                                  continuous=args.bitcrush_continuous)
+            return FX.fx_bitcrush(left, right, params[0], int(params[1]), block=block)
         if effect_id == 9 and not args.no_pitchshift:
             mix, amount = params[:2]
             return FX.fx_pitchshift(left, right, mix, amount, block=block,
@@ -858,10 +856,6 @@ def build_arg_parser():
     ap.add_argument("--gate-hard-binary", action="store_true",
                     help="diagnostic: Gate as a plain 50%% duty cycle instead "
                          "of the transcribed 16-entry pattern table (audio_engine.md 9.3)")
-    ap.add_argument("--bitcrush-continuous", action="store_true",
-                    help="diagnostic: BitCrusher's hold grid runs once across "
-                         "the whole segment instead of realigning every block "
-                         "(audio_engine.md 9.3)")
     ap.add_argument("--laser-easing", action="store_true",
                     help="diagnostic: apply the laser's C7 curve type to the "
                          "knob value, not just linear interpolation of "

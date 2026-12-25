@@ -325,16 +325,10 @@ def fx_laser_bitcrush(L, R, mix, rate, knob=None, block=64):
     return outL, outR
 
 
-def fx_bitcrush(L, R, mix, rate, block=64, continuous=False):
+def fx_bitcrush(L, R, mix, rate, block=64):
     m = mixof(mix)
     rate = int(clampf(int(rate), 1, 30))
     outL, outR = L.copy(), R.copy()
-    if continuous:
-        loc = np.arange(L.size)
-        src = loc - (loc % rate)
-        outL[:] = (1.0 - m) * L + m * L[src]
-        outR[:] = (1.0 - m) * R + m * R[src]
-        return outL.astype(np.float32), outR.astype(np.float32)
     for i, j in blocks(L.size, block):
         loc = np.arange(j - i)
         src = i + (loc - (loc % rate))
