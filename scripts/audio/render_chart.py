@@ -310,7 +310,6 @@ class Render:
         self.skipped = collections.Counter()
         self.snapped = collections.Counter()
         self.flanger_counter = 0
-        self.wobble_state = {} if args.wobble_persist else None
 
     def quantize_stage(self, values):
         if self.args.no_stage_clip:
@@ -365,7 +364,7 @@ class Render:
             rate = float(rate)
             period = rate * beat if args.wobble_legacy_period else beat / max(rate, 1e-6)
             return FX.fx_wobble(left, right, mix, int(filter_type), int(wave_type), freq_a, freq_b, period, q,
-                                block=block, state=self.wobble_state)
+                                block=block)
         if effect_id == 7:
             return FX.fx_bitcrush(left, right, params[0], int(params[1]), block=block)
         if effect_id == 9 and not args.no_pitchshift:
@@ -828,11 +827,6 @@ def build_arg_parser():
                     help="per-block coefficient/LFO update size in frames "
                          "(the engine uses the audio callback size; 512 measured "
                          "closest against a capture)")
-    ap.add_argument("--wobble-persist", action="store_true",
-                    help="diagnostic: carry Wobble's LFO counter across notes "
-                         "instead of restarting it at each one. The wrapper "
-                         "zeroes the counter per note (0x1806329eb), so this is "
-                         "the wrong model - it exists to A/B the difference")
     ap.add_argument("--no-grid-snap", action="store_true",
                     help="diagnostic: start grid-locked effects at the note "
                          "instead of at the previous grid boundary. The engine "
