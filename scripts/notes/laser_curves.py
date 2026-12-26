@@ -165,21 +165,28 @@ def _refit_loose_legs(polyline, kept, min_gap, lead_ticks=0):
     """The spacing pass can drop a corner that fits a little later, or keep the sample next to the best one."""
     points = list(kept)
     points[0] = (points[0][0] + lead_ticks, points[0][1])
+    # A slope after a slam starts where the slam ends, unless the laser already moved during the slam.
+    if len(polyline) > 1 and polyline[1][0] > points[0][0]:
+        polyline = [points[0]] + polyline[1:]
 
     def best_between(before, after):
+        first, last = before[0] + min_gap, after[0] - min_gap
+        # A move shorter than min_gap has no sample inside the window, so its ends count as samples too.
+        samples = polyline + [(t, _interpolate_at(polyline, t)) for t in (first, last)]
+
         def error(point):
-            return max(_leg_error(polyline, before, point), _leg_error(polyline, point, after))
-        fits = [(error(p), p) for p in polyline if before[0] + min_gap <= p[0] <= after[0] - min_gap]
-        return min(fits, default=(math.inf, None)), error
+            return max(_leg_error(samples, before, point), _leg_error(samples, point, after))
+        fits = [(error(p), p) for p in samples if first <= p[0] <= last]
+        return min(fits, default=(math.inf, None)), error, _leg_error(samples, before, after)
 
     i = 1
     while i < len(points):
-        (gap_error, point), _error = best_between(points[i - 1], points[i])
-        if gap_error < _leg_error(polyline, points[i - 1], points[i]) - LOOSE_LEG_GAIN:
+        (gap_error, point), _error, leg_error = best_between(points[i - 1], points[i])
+        if gap_error < leg_error - LOOSE_LEG_GAIN:
             points.insert(i, point)
         i += 1
     for i in list(range(1, len(points) - 1)) * 2:
-        (new_error, point), error = best_between(points[i - 1], points[i + 1])
+        (new_error, point), error, _leg = best_between(points[i - 1], points[i + 1])
         if new_error < error(points[i]) - SHIFT_GAIN:
             points[i] = point
     return [kept[0]] + points[1:]
