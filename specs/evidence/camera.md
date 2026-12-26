@@ -15,7 +15,18 @@ The numbers behind [`../camera.md`](../camera.md). Read this when you need to ch
 ## Reference charts are hand-made
 
 * `zoom_top` slopes cluster around 135 to 160 (140.00 recurs in 5 songs, R² >= 0.999). `zoom_bottom` clusters around -117 to -136.
-* `Realize` payloads are identical across the matched v10/v12 charts, but 5 of 148 v13 charts differ. Not tested as a zoom-scale cause.
+* `Realize` payloads are identical across the matched v10/v12 charts, but 5 of 148 v13 charts differ.
+
+## Zoom scale
+
+* Hand-chart values at the exact tick of a vox row, most common first: `CAM_RotX` 0.12 17, 0.25 35, 0.36 55, 0.5 80, 0.61 115, -0.25 -25, -0.38 -40, -0.5 -60 or -50, -1 -120. `CAM_Radi` 0.25 -25, 0.36 -40, 0.5 -60, 0.74 -95, 0.86 -110, 1 -130, -0.25 20, -0.5 40, -0.75 50, -1 75. A fixed factor on the raw value doesn't fit either list, the `Realize` parabola does.
+* Per-song factor on the real value, 376 and 388 songs, quartiles: 605, 629, 634 per radian and -2.71, -2.64, -2.60 per unit. Median error at 630 and -2.7: 1.1 steeper, 3.2 flatter, 2.6 farther, 2.8 nearer.
+* Two songs have other `CAM_Radi` rows (36.12, 55.12, 80.12 and 36.12, 70.12, 130.12). Median error there drops from 43 with the old factor on the raw value to 1 and 4. Their 0 position isn't `zoom_bottom=0`, so 60.12 is the reference for every row.
+* Whole zoom track sampled every 16th note against the 725 hand charts, old linear scale against this one: `zoom_top` mean error 2.45 to 2.14, charts within 2 units 421 to 491 of 629; `zoom_bottom` 3.63 to 3.27, 313 to 428 of 702.
+* The game's camera (2026-10-27 build): `FUN_1804ff060` builds a look-to view from (0, 0, -3) along +z and a perspective projection with a vertical field of view of 1.0245 rad. `FUN_180502600` places the lane space at (0, 0, distance), rotated by the angle. The view is shifted 390 px down on the 1920 px screen. The judgement line's size is therefore proportional to 1 / (distance + 3).
+* KSM v1 (`play_draw_frame.hsp`) turns `zoom_top` into a rotation of 2400 per full turn with the height divided by 2.5, and moves the near edge of the lane towards the camera by `zoom_bottom` / 180, or / 450 when positive. Its camera is at (0, 45, -366), pitched down 15 degrees with a 45 degree field of view. Matching the judgement line's size exactly would take about -2.4 per unit zooming out and -6 zooming in.
+* 1494 charts have the wide `CAM_RotX` row (0.28, 0.72, 1.57). No hand chart covers it.
+* Rows at or after `#END POSITION`: 3863 in 1475 charts. They used to add 36856 empty measures to 1393 charts, up to 194 in one.
 * Tilt style varies by song: 5 songs use no manual tilt, others up to 7.37 events per laser run (`furiko_doll/mxm`).
 
 ## Tilt sign and magnitude

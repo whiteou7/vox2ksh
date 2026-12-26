@@ -4,6 +4,7 @@ import bisect
 import math
 import os
 import sys
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for _sibling in ("notes", "shared", "camera", "audio"):
@@ -18,6 +19,9 @@ FX_CHIP, FX_HOLD = "2", "1"
 
 # USC steps each ksh row by a whole number of its 240-per-beat ticks, so a finer row spacing (a 480-resolution vox can need 1920 rows a measure) truncates to zero and collapses the measure.
 USC_TICKS_PER_BEAT = 240
+
+# The longest measure seen in hand-made KSM v1 charts, in quarter notes.
+MAX_MEASURE_BEATS = 50
 
 DIFF_MAP = {"1n": "light", "2a": "challenge", "3e": "extended",
             "4i": "infinite", "5m": "infinite"}
@@ -96,6 +100,22 @@ def _format_curve(curve):
     return "%.2f;%.2f" % curve
 
 
+def _ksh_measures(chart, last_measure):
+    """(start tick, length, time signature) of each ksh measure. A bar line the game hides joins its measure to the one before."""
+    tl = chart.tl
+    out = []
+    for measure in range(last_measure + 1):
+        length = tl.measure_length(measure)
+        if out and measure in chart.hidden_bars and out[-1][1] + length <= MAX_MEASURE_BEATS * tl.res:
+            start, joined, _signature = out[-1]
+            whole_notes = Fraction(joined + length, 4 * tl.res)
+            scale = math.ceil(4 / whole_notes.denominator)
+            out[-1] = (start, joined + length, (whole_notes.numerator * scale, whole_notes.denominator * scale))
+        else:
+            out.append((tl.measure_start_tick(measure), length, tl.timesig_at_measure(measure)))
+    return out
+
+
 def _camera_events_by_tick(chart, pretilt_fix, simulate_tilt):
     options, spins = {}, {}
     for (tick, value) in camera_events.compute_tilt_events(chart, pretilt_fix=pretilt_fix, simulate=simulate_tilt):
@@ -148,12 +168,13 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
     # A chart with one constant BPM states it in the header only.
     multi_bpm = len({bpm for _tick, bpm in bpm_changes}) > 1
     bpm_change_at_tick = dict(bpm_changes if multi_bpm else bpm_changes[1:])
-    beat_by_measure = {measure: (numerator, denominator) for (measure, numerator, denominator) in tl.beats}
+    # KSM v1 has no scroll speed to match ConstantScroll or the other ManualSpeed values, only a full stop.
+    stop_at_tick = {start: round((end - start) * 48 / tl.res) for (start, end) in chart.scroll_stops}
 
     last_tick = _chart_last_tick(button_lanes, laser_lanes, [*camera_options, *spin_tokens])
     last_measure, _ = tl.measure_and_offset(last_tick)
 
-    anchor_ticks = set(bpm_change_at_tick) | set(camera_options) | set(spin_tokens)
+    anchor_ticks = set(bpm_change_at_tick) | set(stop_at_tick) | set(camera_options) | set(spin_tokens)
     for lane in button_lanes + laser_lanes:
         anchor_ticks |= lane.grid_anchor_ticks()
     sorted_anchors = sorted(anchor_ticks)
@@ -161,10 +182,7 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
     lines = _ksh_header(chart, bpm_changes, tl.beats, meta=meta)
     current_time_signature = None
 
-    for measure in range(last_measure + 1):
-        measure_length_ticks = tl.measure_length(measure)
-        measure_start = tl.measure_start_tick(measure)
-
+    for measure_start, measure_length_ticks, time_signature in _ksh_measures(chart, last_measure):
         first = bisect.bisect_left(sorted_anchors, measure_start)
         end = bisect.bisect_left(sorted_anchors, measure_start + measure_length_ticks)
         offsets = (tick - measure_start for tick in sorted_anchors[first:end])
@@ -172,10 +190,8 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
         ticks_per_slot = measure_length_ticks // subdivisions
         assert ticks_per_slot * USC_TICKS_PER_BEAT % tl.res == 0, "row spacing off USC's tick grid"
 
-        time_signature = beat_by_measure.get(measure)
-        if time_signature is not None:
-            if measure == 0 or time_signature != current_time_signature:
-                lines.append("beat=%d/%d" % time_signature)
+        if time_signature != current_time_signature:
+            lines.append("beat=%d/%d" % time_signature)
             current_time_signature = time_signature
 
         for slot in range(subdivisions):
@@ -183,6 +199,8 @@ def convert(vox_path, out_path, camera=False, meta=None, slam_gap_frac=laser.SLA
             if tick in bpm_change_at_tick:
                 lines.append("t=%s" % _format_bpm(bpm_change_at_tick[tick]))
             lines.extend(camera_options.get(tick, ()))
+            if tick in stop_at_tick:
+                lines.append("stop=%d" % stop_at_tick[tick])
 
             for side, lane in zip("lr", fx_lanes):
                 if tick in lane.hold_start_set:

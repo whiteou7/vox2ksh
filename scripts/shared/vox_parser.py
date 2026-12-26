@@ -20,6 +20,9 @@ def read_sections(path):
         if stripped.split("//", 1)[0].strip() == "#END":
             current_tag = None
         elif stripped.startswith("#"):
+            # Inside a section the game reads a "#" line as a row and drops it.
+            if current_tag is not None:
+                continue
             current_tag = stripped
             sections.setdefault(current_tag, [])
         elif current_tag is not None and stripped:
@@ -165,6 +168,7 @@ class LaserPoint:
     roll_length: int
     cells_per_chain: int
     audio_mode: int = 0
+    written_pos: float = 0.0  # the sound filters follow this one, notes and tilt follow pos
 
 
 @dataclass(slots=True, eq=False)
@@ -194,6 +198,21 @@ def parse_button_track(sections, tl, tag):
     return out
 
 
+SMALL_LASER_STEP = 0.02068504
+
+
+def _hold_small_steps(points, version, cell_div):
+    """The game draws and judges a step this small as no movement: the point stays where the last moving point was."""
+    held = previous = None
+    for point in points:
+        if previous is not None and point.node_type != 1:
+            far_apart = (point.tick - previous.tick) * cell_div > 3
+            if ((version < 12 or (point.curve_type == previous.curve_type == 0 and far_apart))
+                    and abs(point.written_pos - held) <= SMALL_LASER_STEP):
+                point.pos = held
+        held, previous = point.pos, point
+
+
 def parse_laser_track(sections, tl, tag, version):
     out = []
     for line in sections.get(tag, []):
@@ -202,7 +221,8 @@ def parse_laser_track(sections, tl, tag, version):
             continue
         pos = float(fields[1])
         if version < 12 or pos > 1.0:
-            pos = pos / 127.0
+            # Both middle steps are the exact centre.
+            pos = 0.5 if pos in (63, 64) else pos / 127.0
 
         def column(index):
             return int(fields[index]) if len(fields) > index else None
@@ -213,22 +233,76 @@ def parse_laser_track(sections, tl, tag, version):
             tick=tl.tick_of_position(fields[0]), pos=pos, node_type=int(fields[2]), roll_type=int(fields[3]),
             effect=int(fields[4]), width=int(fields[5]), curve_type=column(7) or 0,
             roll_length=column(8 + shift) or 0, cells_per_chain=column(9 + shift),
-            audio_mode=(column(8) or 0) if shift else 0))
+            audio_mode=(column(8) or 0) if shift else 0, written_pos=pos))
     out.sort(key=lambda p: p.tick)
+    _hold_small_steps(out, version, tl.cell_div)
     return out
+
+
+def control_rows(sections, control_types, min_fields):
+    for line in sections.get("#SPCONTROLER", []) + sections.get("#LOCKED_SPCONTROLER", []):
+        fields = line.split()
+        if len(fields) >= min_fields and fields[1] in control_types:
+            yield fields
+
+
+# Realize's C2 and its built-in values at -1, 0 and 1
+REALIZED_CONTROLS = {"CAM_Radi": ("3", (103.12, 60.12, 110.12)), "CAM_RotX": ("4", (1.157, 0.72, 1.567))}
 
 
 def parse_camera_segments(sections, tl, control_type):
+    """CAM_RotX values come out in radians and CAM_Radi ones in distance units, both relative to the built-in 0 position."""
+    realize_id, curve = REALIZED_CONTROLS.get(control_type, (None, None))
+    neutral = curve[1] if curve else 0.0
+
+    def value(field):
+        x = float(field.lstrip("d"))
+        if curve is None:
+            return x
+        low, mid, high = curve
+        return mid - neutral + (high - low) / 2 * x + ((high + low) / 2 - mid) * x * x
+
     out = []
-    for line in sections.get("#SPCONTROLER", []) + sections.get("#LOCKED_SPCONTROLER", []):
-        fields = line.split()
-        if len(fields) < 6 or fields[1] != control_type:
+    for fields in control_rows(sections, (control_type, "Realize"), 6):
+        if fields[1] == "Realize":
+            if fields[2] == realize_id and len(fields) > 6:
+                curve = tuple(float(field) for field in fields[4:7])
             continue
         node_type = int(float(fields[6].lstrip("d"))) if len(fields) > 6 else 0
         out.append(CameraSeg(*tl.tick_and_length(fields[0], int(float(fields[3]))),
-                             float(fields[4].lstrip("d")), float(fields[5].lstrip("d")), node_type, int(float(fields[2]))))
+                             value(fields[4]), value(fields[5]), node_type, int(float(fields[2]))))
     out.sort(key=lambda s: s.tick)
     return out
+
+
+def parse_scroll_stops(sections, tl, end_tick):
+    """(start, end) of each stretch where the notes stand still: a pause in #BPM INFO or a ManualSpeed of 0."""
+    changes = []
+    for fields in (line.split() for line in sections.get("#BPM INFO", [])):
+        changes.append((tl.tick_of_position(fields[0]), "pause", len(fields) > 2 and fields[2].endswith("-")))
+    for fields in control_rows(sections, ("ManualSpeed",), 5):
+        changes.append((tl.tick_of_position(fields[0]), "speed", float(fields[4].lstrip("f")) == 0.0))
+    changes.sort(key=lambda change: change[0])
+
+    stops, active, start = [], set(), 0
+    for tick, kind, stopped in changes + [(end_tick, "pause", False), (end_tick, "speed", False)]:
+        was_stopped = bool(active)
+        (active.add if stopped else active.discard)(kind)
+        if active and not was_stopped:
+            start = tick
+        elif was_stopped and not active and tick > start:
+            stops.append((start, tick))
+    return stops
+
+
+def parse_hidden_bars(sections):
+    """Measures whose bar line BAROFF hides and BAR doesn't add back."""
+    switches = sorted((parse_position(fields[0])[0], fields[4] == "ON") for fields in control_rows(sections, ("BAROFF",), 5))
+    hidden = set()
+    for (start, off), (stop, _off) in zip(switches, switches[1:] + [(TABLE_MEASURES, False)]):
+        if off:
+            hidden.update(range(start, stop))
+    return hidden - {parse_position(fields[0])[0] for fields in control_rows(sections, ("BAR",), 2)}
 
 
 def parse_tilt_modes(sections, tl):
@@ -262,16 +336,31 @@ class VoxChart:
 
         end_position = self.sec.get("#END POSITION")
         self.end_tick = self.tl.tick_of_position(end_position[0]) if end_position else self._infer_end_tick()
+        self.scroll_stops = parse_scroll_stops(self.sec, self.tl, self.end_tick)
+        self.hidden_bars = parse_hidden_bars(self.sec)
 
     @cached_property
     def camera(self):
         return {
-            "tilt": parse_camera_segments(self.sec, self.tl, "Tilt"),
-            "cam_rotx": parse_camera_segments(self.sec, self.tl, "CAM_RotX"),
-            "cam_radi": parse_camera_segments(self.sec, self.tl, "CAM_Radi"),
-            "bil_rotz": parse_camera_segments(self.sec, self.tl, "BIL_RotZ"),
+            "tilt": self._camera_segments("Tilt"),
+            "cam_rotx": self._camera_segments("CAM_RotX"),
+            "cam_radi": self._camera_segments("CAM_Radi"),
+            "bil_rotz": self._camera_segments("BIL_RotZ"),
             "tilt_mode": parse_tilt_modes(self.sec, self.tl),
         }
+
+    def _camera_segments(self, control_type):
+        """The rows up to #END POSITION. The game ignores the ones that start there or later, and one that crosses it is cut."""
+        out = []
+        for seg in parse_camera_segments(self.sec, self.tl, control_type):
+            if seg.tick >= self.end_tick:
+                continue
+            if seg.end_tick > self.end_tick:
+                length = self.end_tick - seg.tick
+                seg.end = seg.start + (seg.end - seg.start) * length / seg.length
+                seg.length = length
+            out.append(seg)
+        return out
 
     def _infer_end_tick(self):
         holds = [n.end_tick for track in self.bt + self.fx for n in track]

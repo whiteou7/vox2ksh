@@ -6,16 +6,18 @@ Scope: lane tilt, spin and swing, and top/bottom zoom.
 
 Initially, the tool used regression to map the game's tilt/zoom values to match KSM values, since they use different unit, using data from manual converts and vox files. This mapping provides unclean result because of: 1. pretilt, and 2. sometimes the chart will use manual tilt points in combination with tilt from elements such as laser, which will leads to awkward transition in KSM. Therefore since 1.5.0, the tool simulates tilt rendered by the game in KSM using manual tilt throughout the chart.
 
-`shared/vox_parser.py` parses four control types into `VoxChart.camera`: `tilt`, `cam_rotx`, `cam_radi` and `bil_rotz`, plus the `#TILT MODE INFO` rows as `tilt_mode`. It reads `#LOCKED_SPCONTROLER` like `#SPCONTROLER` and splits rows on any whitespace, as the game does. `Realize`, `SpecialN`, `Morphing2`, `LaneY` and the rest stay raw.
+`shared/vox_parser.py` parses four control types into `VoxChart.camera`: `tilt`, `cam_rotx`, `cam_radi` and `bil_rotz`, plus the `#TILT MODE INFO` rows as `tilt_mode`. It reads `#LOCKED_SPCONTROLER` like `#SPCONTROLER` and splits rows on any whitespace, as the game does. `Realize` rows are applied to `cam_rotx` and `cam_radi`, whose values come out in radians and distance units relative to the built-in 0 position (0.72 and 60.12). Rows that start at or after `#END POSITION` are dropped, and one that crosses it is cut there. `SpecialN`, `Morphing2`, `LaneY` and the rest stay raw.
 
 ```
-C0=timing  C1=control-type  C2=2 (rarely 1 or 3)  C3=length(cells)  C4=start  C5=end  C6=node-type(Tilt only)  C7=0
+C0=timing  C1=control-type  C2=2 (start from C4; any other value starts from the current position)  C3=length(cells)  C4=start  C5=end  C6=node-type(Tilt only)  C7=0
 ```
 
 ## Zoom
 
 * `CAM_RotX` maps positively to `zoom_top`. `CAM_Radi` maps negatively to `zoom_bottom`.
-* `ROTX_TO_ZOOM_TOP = 140.0` and `RADI_TO_ZOOM_BOTTOM = -125.0`, picked as central values.
+* The chart's `Realize` rows turn both values into a real angle and distance through a parabola (`vox_format.md`). The converter scales the real values: `ROTX_TO_ZOOM_TOP = 630.0` per radian and `RADI_TO_ZOOM_BOTTOM = -2.7` per distance unit, both fitted to the hand-made charts.
+* Both scales also hold up against the two games' cameras. A lane the game shows face-on (90 degrees) is face-on in KSM at a `zoom_top` between 504 and 559, and the scale gives 536. Zooming out, the scale shrinks the judgement line about as much as the game does. Zooming in, KSM moves the lane 2.5 times less per unit, so the lane grows less than in the game. The hand-made charts use the same scale both ways.
+* Rows whose C2 isn't 2 start from the current position. Only the two tutorial charts have such rows.
 
 ## Tilt
 
@@ -154,4 +156,4 @@ Each charter picks one scale per song, so pooling samples hides the law. 24 is t
 
 The length is `C8` up to format 12 and `C9` from format 13, for every roll type. An earlier version said this applied only to types 6 and 7, so converted v13 charts dropped every explicit length and fell back to the default.
 
-The shift comes from the game's row parser, which reads all ten columns before it looks at the roll type. Details are in `vox_format.md`. `shared/vox_parser.py` resolves this per chart, so `camera_events.py` has no version test. The v13 length unit is assumed to match v10 and v12, since no v13 chart has hand-chart coverage.
+The shift comes from the game's row parser, which reads all ten columns before it looks at the roll type. Details are in `vox_format.md`. `shared/vox_parser.py` resolves this per chart, so `camera_events.py` has no version test. The v13 length is in the same unit as v10 and v12: the game stores both in one field and reads it without looking at the version.
